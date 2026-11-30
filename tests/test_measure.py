@@ -1,21 +1,8 @@
-"""Tests of measure.py: risk, observations, verdicts, suggested pause."""
-import copy
+"""Tests of measure.py: observations, verdicts, causes, TTL 10%."""
 import json
 
 import pytest
 from conftest import exact_row
-
-
-def test_estimate_counts_separate_system_prompt(env):
-    p = env.plugin
-    base = {"messages": [{"role": "user", "content": "x" * 4000}], "tools": []}
-    def est(request):
-        return p.score_risk({}, {"request": request})["tokens_at_risk"]
-
-    plain = est(base)
-    with_sys = est(dict(base, system="y" * 40000))
-    with_instr = est(dict(base, instructions="y" * 40000))
-    assert with_sys >= plain + 9000 and with_instr >= plain + 9000
 
 
 def test_cache_lost_is_one_rule_for_every_turn(env):
@@ -93,8 +80,8 @@ def test_small_trim_after_long_pause_is_judged_for_cache_loss(env):
                                                        dispatch_ts=3942, ts=3943))
     assert row["cause"] is None and row["gap_s"] == 3932
     verdict = env.plugin.evaluate_observations([exact_row(prompt_tokens=85179), row])[-1]
-    text = env.plugin._outcome_text(verdict)
-    assert text.startswith("cache lost") and "rebilled" in text
+    assert env.plugin._lost_tokens(verdict) == ("pause", verdict["miss_delta"])
+    assert verdict["miss_delta"] > 50000
 
 
 def test_two_percent_trim_with_full_cache_read_is_judged_as_reused(env):
@@ -102,8 +89,7 @@ def test_two_percent_trim_with_full_cache_read_is_judged_as_reused(env):
     row = env.plugin.detect_observation(state, attempt(prompt_tokens=83475, cache_read_tokens=83000))
     assert row["cause"] is None
     verdict = env.plugin.evaluate_observations([exact_row(prompt_tokens=85179), row])[-1]
-    text = env.plugin._outcome_text(verdict)
-    assert "reused" in text and "context changed" not in text
+    assert env.plugin._lost_tokens(verdict) is None
 
 
 def test_twenty_percent_drop_is_still_context_changed(env):
@@ -111,7 +97,7 @@ def test_twenty_percent_drop_is_still_context_changed(env):
     row = env.plugin.detect_observation(state, attempt(prompt_tokens=68143, cache_read_tokens=68000))
     assert row["cause"] == "rewrite"
     verdict = env.plugin.evaluate_observations([exact_row(prompt_tokens=85179), row])[-1]
-    assert "context changed" in env.plugin._outcome_text(verdict)
+    assert env.plugin._lost_tokens(verdict) is None  # reloaded 143 of 68143: the cache was kept
 
 
 def test_legacy_session_state_has_no_exact_baseline(env):
@@ -221,110 +207,38 @@ def test_verdict_exact_threshold_and_floored_deficit(env):
     assert result[2]["cold"] is False and result[2]["miss_delta"] == 0
 
 
-def test_default_context_floor_is_twenty_thousand(env):
-    score = env.plugin.score_risk({"prompt_tokens": 20000}, {"request": None})
-    assert score["factors"]["floor_crossed"]
-    assert not env.plugin.score_risk({"prompt_tokens": 19999}, {"request": None})["factors"]["floor_crossed"]
-
-
-def test_score_risk_reports_gap_and_floor_independently(env):
-    request = {"messages": [{"role": "user", "content": "x" * 100000}]}
-    risk = env.plugin.score_risk(
-        {"last_api_ts": 100, "prompt_tokens": 5000},
-        {"request": request, "now": 400, "settings": {"pause_m": 5}},
-    )
-    assert risk["tokens_at_risk"] >= 20000
-    assert risk["factors"] == {"gap_s": 300.0, "window_crossed": True, "floor_crossed": True}
-    small = env.plugin.score_risk(
-        {"last_api_ts": 100, "prompt_tokens": 5000},
-        {"request": {}, "now": 400, "settings": {"pause_m": 5}},
-    )
-    assert small["tokens_at_risk"] == 5000 and small["factors"]["window_crossed"] is True
-    assert small["factors"]["floor_crossed"] is False
-
-
-def test_score_risk_reuses_history_when_request_is_missing(env):
-    risk = env.plugin.score_risk(
-        {"last_api_ts": 500, "prompt_tokens": 25000},
-        {"request": None, "now": 1000, "settings": {"pause_m": 5}},
-    )
-    assert risk == {
-        "tokens_at_risk": 25000,
-        "factors": {"gap_s": 500.0, "window_crossed": True, "floor_crossed": True},
-    }
-
-
-def test_score_risk_uses_settings_overrides(env):
-    risk = env.plugin.score_risk(
-        {"last_api_ts": 90, "prompt_tokens": 3000},
-        {"request": {}, "now": 200, "settings": {"pause_m": 1, "size_k": 2.5}},
-    )
-    assert risk["factors"] == {"gap_s": 110.0, "window_crossed": True, "floor_crossed": True}
-
-
-def test_score_risk_estimates_all_provider_prompt_fields(env):
-    parts = {
-        "messages": [{"role": "user", "content": "m" * 80000}],
-        "input": [{"role": "user", "content": "ignored when messages exist"}],
-        "tools": [{"name": "tool", "schema": "t" * 30000}],
-        "system": "s" * 30000,
-        "instructions": "i" * 30000,
-    }
-    risk = env.plugin.score_risk(
-        {}, {"request": parts, "now": 100, "settings": {"min_context_tokens": 1}},
-    )
-    request_only = env.plugin.score_risk(
-        {}, {"request": {"messages": parts["messages"]}, "now": 100, "settings": {}},
-    )
-    assert risk["tokens_at_risk"] > request_only["tokens_at_risk"]
-
-
-def test_score_risk_rejects_invalid_numbers_and_ignores_future_session_time(env):
-    for bad in (None, -1, float("nan"), float("inf"), True):
-        risk = env.plugin.score_risk(
-            {"last_api_ts": bad, "prompt_tokens": bad},
-            {"request": None, "now": float("nan"), "settings": {}},
-        )
-        assert risk == {
-            "tokens_at_risk": 0,
-            "factors": {"gap_s": None, "window_crossed": False, "floor_crossed": False},
-        }
-    future = env.plugin.score_risk(
-        {"last_api_ts": 200, "prompt_tokens": 50000},
-        {"request": None, "now": 100, "settings": {}},
-    )
-    assert future["factors"]["gap_s"] is None and not future["factors"]["window_crossed"]
-
-
-def test_score_risk_does_not_mutate_inputs(env):
-    state = {"last_api_ts": 1, "prompt_tokens": 10}
-    payload = {"request": {"messages": [{"content": "x"}]}, "now": 2, "settings": {}}
-    before = copy.deepcopy((state, payload))
-    env.plugin.score_risk(state, payload)
-    assert (state, payload) == before
-
-
-def _tokens(env, messages):
-    return env.plugin.score_risk({}, {"request": {"messages": messages}})["tokens_at_risk"]
-
-
-def test_images_cost_a_flat_amount_not_their_base64_length(env):
-    text = {"role": "user", "content": "word " * 4000}  # about 5k tokens
-    base = _tokens(env, [text])
-    blob = "data:image/png;base64," + "A" * 400_000
-    chat = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": blob}}]}
-    resp = {"role": "user", "content": [{"type": "input_image", "image_url": blob}]}
-    anth = {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "data": "A" * 400_000}}]}
-    for image in (chat, resp, anth):
-        messages = [text, image]
-        before = json.dumps(messages)
-        assert 5000 <= _tokens(env, messages) <= base + 1700
-        assert json.dumps(messages) == before  # caller data untouched
-    assert base >= 4900  # ordinary text is still counted by length
-
-
 @pytest.mark.parametrize("count,text", [
     (0, "0"), (999, "999"), (1000, "1k"), (1499, "1k"), (1500, "2k"), (23_400, "23k"),
     (999_499, "999k"), (999_500, "1.0M"), (1_234_567, "1.2M")])
 def test_short_tokens(env, count, text):
     assert env.plugin._short_tokens(count) == text
+
+
+def test_a_change_after_a_long_pause_is_filed_under_its_cause(env):
+    # No relabelling as `pause`: the cache loss goes to the change that is named.
+    rows = [
+        exact_row(cause="model_switch", gap_s=7200, prompt_tokens=1000, cache_read_tokens=0),
+        exact_row(cause="rewrite", part="tools", gap_s=7200, prompt_tokens=1000, cache_read_tokens=0),
+        exact_row(cause="rewrite", gap_s=7200, prompt_tokens=1000, cache_read_tokens=0, prev_prompt_tokens=1000),
+    ]
+    assert [env.plugin._lost_tokens(r) for r in rows] == [
+        ("model changed", 1000), ("tools changed", 1000), ("context changed", 1000)]
+
+
+def test_a_loss_with_no_cause_is_pause_or_unexplained(env):
+    lost = dict(cause=None, prompt_tokens=1000, cache_read_tokens=0, prev_prompt_tokens=1000, evaluable=True, cold=True,
+                miss_delta=1000)
+    assert env.plugin._lost_tokens(exact_row(gap_s=60, **lost)) == ("pause", 1000)
+    assert env.plugin._lost_tokens(exact_row(gap_s=59, **lost)) == ("unexplained", 1000)
+
+
+@pytest.mark.parametrize("row, expected", [
+    (exact_row(cause=None, prev_prompt_tokens=2000, prompt_tokens=2000, cache_read_tokens=0), True),  # a 2k loss counts
+    (exact_row(cause=None, prev_prompt_tokens=2000, prompt_tokens=2000, cache_read_tokens=2000), False),
+    (exact_row(cause="model_switch", prompt_tokens=2000, cache_read_tokens=0), True),
+    (exact_row(cause="model_switch", prompt_tokens=2000, cache_read_tokens=2000), False),
+    (exact_row(cause="start", prompt_tokens=2000, cache_read_tokens=0), False),
+    (exact_row(cause="usage_missing", prompt_tokens=None, cache_read_tokens=None, cache_write_tokens=None), False),
+])
+def test_maybe_lost_is_a_cheap_look_with_no_size_floor(env, row, expected):
+    assert env.plugin._maybe_lost(row) is expected

@@ -163,7 +163,7 @@ def test_storage_lock_gives_up_instead_of_waiting(env, monkeypatch):
 def test_housekeeping_keeps_newest_session_files(env, monkeypatch):
     import os
 
-    env.settings["chat_files"] = 3
+    monkeypatch.setattr(env.plugin, "_CHAT_FILES", 3)
     d = env.plugin._sessions_dir()
     now = time.time()
     other = d / "other.txt"
@@ -180,7 +180,7 @@ def test_housekeeping_keeps_newest_session_files(env, monkeypatch):
 def test_housekeeping_runs_once_per_process(env, monkeypatch):
     import os
 
-    env.settings["chat_files"] = 1
+    monkeypatch.setattr(env.plugin, "_CHAT_FILES", 1)
     d = env.plugin._sessions_dir()
     env.plugin._sessions_housekeeping()
     for i, name in enumerate(("a.json", "b.json")):
@@ -235,6 +235,73 @@ def test_a_pause_of_a_minute_is_written_and_a_shorter_one_is_not(env):
     assert env.plugin._get_session("s")["last_api_ts"] == 220.0  # the session file follows every answer
 
 
+def _quick(env, last_read=900, **response):
+    """A chat with a 1000-token prompt whose last call read the cache, then an answer 20 s later."""
+    put_session(env.plugin, "s", {"last_api_ts": 80.0, "model": "p/m1", "api_mode": "chat_completions",
+                                  "prompt_tokens": 1000, "cache_read_tokens": last_read})
+    return _respond(env, 101.0, **response)
+
+
+@pytest.mark.parametrize("response, cause", [
+    ({"prompt": 1000, "cached": 0}, None),  # the cache was lost
+    ({"prompt": 1000, "cached": 700}, None),  # exactly 30 % of the last prompt reloaded
+    ({"prompt": 500, "cached": 500}, "rewrite"),
+    ({"model": "m2"}, "model_switch"),
+])
+def test_a_loss_or_a_cause_is_written_after_a_short_pause(env, response, cause):
+    _quick(env, **response)
+    rows = env.plugin._load_observations()  # kept when read back too
+    assert [(r["cause"], r["gap_s"]) for r in rows] == [(cause, 20.0)]
+    assert not env.plugin._H["data_errors"]
+
+
+def test_a_call_without_usage_is_written_only_after_a_pause(env):
+    put_session(env.plugin, "s", {"last_api_ts": 80.0, "model": "p/m1", "api_mode": "chat_completions"})
+    env.plugin._record_response(_payload(), {"usage": None}, 100.0, 101.0, False)  # 20 s: a tool-call round trip
+    assert env.plugin._load_observations() == []
+    env.plugin._record_response(_payload(), {"usage": None}, 200.0, 201.0, False)
+    assert [r["cause"] for r in env.plugin._load_observations()] == ["usage_missing"]
+
+
+@pytest.mark.parametrize("prompt, cached", [(1000, 1000), (1000, 701), (90000, 1000)])
+def test_a_quick_call_with_no_cause_and_no_loss_is_not_written(env, prompt, cached):
+    _quick(env, prompt=prompt, cached=cached)  # a large new message is not a loss
+    assert env.plugin._load_observations() == []
+
+
+@pytest.mark.parametrize("last_read", [0, None, "many"])
+def test_a_quick_loss_is_not_written_when_the_last_call_read_no_cache(env, last_read):
+    _quick(env, last_read, cached=0)
+    assert env.plugin._load_observations() == []
+
+
+def test_a_provider_without_a_cache_does_not_fill_the_journal(env):
+    put_session(env.plugin, "s", {"last_api_ts": 80.0, "model": "p/m1", "api_mode": "chat_completions"})
+    for ts in (100.0, 120.0, 140.0, 160.0):
+        _respond(env, ts, cached=0)
+    assert env.plugin._load_observations() == []  # the first is a first call: no pause to compare
+    _respond(env, 180.0, cached=1000)
+    assert env.plugin._get_session("s")["cache_read_tokens"] == 1000
+    _respond(env, 200.0, cached=0)  # the cache worked just before: this loss is real
+    _respond(env, 220.0, cached=0)
+    assert [r["ts"] for r in env.plugin._load_observations()] == [200.0]
+
+
+def test_a_quick_first_call_is_not_written(env):
+    put_session(env.plugin, "s", {"last_api_ts": 80.0, "model": "p/m1", "api_mode": "chat_completions"})
+    _respond(env, 101.0, cached=0)
+    assert env.plugin._load_observations() == []
+
+
+def test_rows_under_a_minute_stay_out_of_the_pause_table(env):
+    for cached in (0, 0):
+        _quick(env, cached=cached)
+    evaluated = env.plugin.evaluate_observations(env.plugin._load_observations())
+    assert len(evaluated) == 2
+    assert not any(cell["calls"] for cells in env.plugin._cold_cells(evaluated).values() for cell in cells)
+    assert env.plugin._suggested_pauses(evaluated) == {}
+
+
 def test_a_written_row_holds_no_session_or_request_identifier(env):
     _seed(env, "secret-session")
     _respond(env, 100.0, session_id="secret-session", task_id="secret-session", api_request_id="secret-request")
@@ -253,26 +320,30 @@ def test_a_background_call_writes_no_row_and_leaves_the_chat_baseline(env):
     assert rec["last_api_ts"] == 1.0 and "prompt_tokens" not in rec
 
 
-def test_the_journal_is_read_only_when_a_verdict_is_due(env, monkeypatch):
+def test_the_journal_is_read_only_when_a_loss_may_be_shown(env, monkeypatch):
     _seed(env, "s")
     reads = []
     monkeypatch.setattr(env.plugin, "_read_observations", lambda: reads.append(1) or [])
     usage = {"usage": {"prompt_tokens": 10, "cache_read_tokens": 10}}
     with monkeypatch.context() as m:
         m.setattr(env.plugin, "detect_observation", lambda *a: pytest.fail("background call"))
-        assert env.plugin._record_response(_payload(task_id="bg"), usage, 1.0, 2.0, False) is None
-    assert env.plugin._record_response(_payload(), usage, 1.0, 100.0, False) is None
+        assert env.plugin._record_response(_payload(task_id="bg"), usage, 1.0, 2.0, True) is None
+    env.plugin._record_response(_payload(), usage, 1.0, 100.0, True)  # first call after the seed: a start
     assert reads == []
-    assert env.plugin._record_response(_payload(), usage, 199.0, 200.0, True)["gap_s"] == 99.0
+    lost = {"usage": {"prompt_tokens": 10, "cache_read_tokens": 0}}
+    assert env.plugin._record_response(_payload(), lost, 199.0, 200.0, False) is None  # mode log: no verdict
+    assert reads == []
+    assert env.plugin._record_response(_payload(), lost, 299.0, 300.0, True)["gap_s"] == 99.0
     assert reads == [1]
 
 
-def test_short_pause_row_still_gets_its_verdict(env):
+def test_a_short_pause_loss_gets_its_verdict(env):
     _seed(env, "s")
+    _write_journal(env, [_journal_row(ts=float(i), prompt=1000) for i in range(1, 3)])  # the model reads its cache
     _respond(env, 100.0, prompt=1000, cached=1000)
-    verdict = _respond(env, 105.0, prompt=1100, cached=1000)
-    assert verdict["gap_s"] == 4.0 and verdict["evaluable"] and not verdict["cold"]
-    assert len(env.plugin._load_observations()) == 1
+    verdict = _respond(env, 105.0, prompt=1000, cached=0)  # 4 s later: the cache is lost
+    assert verdict["gap_s"] == 4.0 and verdict["cold"] and verdict["miss_delta"] == 1000
+    assert len(env.plugin._load_observations()) == 4
 
 
 def test_record_counts_early_positive_reads_for_a_zero_read(env):
@@ -285,7 +356,7 @@ def test_record_counts_early_positive_reads_for_a_zero_read(env):
 
 
 def test_trim_keeps_the_journal_near_its_limit_across_many_records(env, monkeypatch):
-    env.settings["journal_rows"] = 1000
+    monkeypatch.setattr(env.plugin, "_JOURNAL_ROWS", 1000)
     path = _write_journal(env, _filler(1400))  # over the limit when the process starts
     for n in range(3):
         _seed(env, f"s{n}")
@@ -298,7 +369,7 @@ def test_trim_keeps_the_journal_near_its_limit_across_many_records(env, monkeypa
 
 
 def test_trim_runs_on_the_first_record_and_then_only_every_few(env, monkeypatch):
-    env.settings["journal_rows"] = 1000
+    monkeypatch.setattr(env.plugin, "_JOURNAL_ROWS", 1000)
     _write_journal(env, _filler(1000))
     _seed(env, "s")
     calls = []

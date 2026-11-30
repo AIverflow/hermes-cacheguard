@@ -8,3 +8,4 @@ __pycache__/
 .scratch/
 .vscode/
 .claude/
+AGENTS.local.md

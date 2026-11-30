@@ -37,36 +37,15 @@ def test_webui_cacheguard_table_is_fenced(webui):
     (obs / "observations.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     out = webui.call("/api/commands/exec", {"command": "/cacheguard"})["output"]
     lines = out.splitlines()
-    assert lines.count("```") == 2, out
-    start, end = [i for i, line in enumerate(lines) if line == "```"]
+    fences = [i for i, line in enumerate(lines) if line == "```"]
+    assert len(fences) == 4, out  # the per-cause table, then the pause table
+    assert lines[fences[0] + 1].startswith("cause"), out
+    start, end = fences[2:]
     fenced = lines[start + 1:end]
     assert fenced[0].startswith("model") and len(fenced) > 1, out
     assert any("fake-model" in line for line in fenced[1:]), out
-    assert not any("fake-model" in line for line in lines[:start] + lines[end + 1:]), out
-
-
-def test_webui_block_shows_blocked_then_resend_sends(webui, fake_provider):
-    sid = webui.call("/api/session/new", {})["session"]["session_id"]
-
-    def messages():
-        return webui.call("/api/session?session_id=" + sid)["session"].get("messages") or []
-
-    def texts(role):
-        return [str(m.get("content")) for m in messages() if m["role"] == role]
-
-    webui.call("/api/chat/start", {"session_id": sid, "message": "hello"})
-    _until(lambda: texts("assistant"), "first reply")
-    webui.home.age_sessions()  # the pause is at least 1 minute: make the first call look 2 minutes old
-    _until(lambda: _start(webui, sid, "second"), "second turn accepted")  # 409 while the first turn ends
-    _until(lambda: any("BLOCKED" in t for t in texts("assistant")), "BLOCKED reply")
-    assert not any("second" in str(r["messages"][-1]["content"]) for r in fake_provider.requests)  # not sent
-
-    # The web UI's own /retry endpoint hands back the placeholder Hermes stores for a blocked
-    # message, not the typed text: so the same text is sent again by hand.
-    _until(lambda: _start(webui, sid, "second"), "resend accepted")
-    _until(lambda: texts("assistant")[-1:] == ["pong"], "reply after resend")
-    sent = [r["messages"] for r in fake_provider.requests if "second" in str(r["messages"][-1]["content"])]
-    assert len(sent) == 1 and not any("CACHEGUARD" in str(m["content"]) for m in sent[0])
+    outside = [line for i, line in enumerate(lines) if not any(a < i < b for a, b in zip(fences[::2], fences[1::2], strict=True))]
+    assert not any("fake-model" in line for line in outside), out
 
 
 def _content_text(message):
@@ -91,7 +70,7 @@ def test_webui_retry_after_block_sends_the_typed_text(webui, fake_provider):
 
     webui.call("/api/chat/start", {"session_id": sid, "message": "hello"})
     _until(lambda: texts("assistant"), "first reply")
-    webui.home.age_sessions()
+    webui.call("/api/session/update", {"session_id": sid, "model": "other-model", "model_provider": "custom"})
     _until(lambda: _start(webui, sid, "second message"), "second turn accepted")
     _until(lambda: any("BLOCKED" in t for t in texts("assistant")), "BLOCKED reply")
 
@@ -155,3 +134,4 @@ def test_webui_model_switch_is_blocked_then_resend_sends(webui, fake_provider):
     _until(lambda: replies()[-1:] == ["pong"], "reply after resend")
     sent = [r for r in fake_provider.requests if "second" in str(r["messages"][-1]["content"])]
     assert len(sent) == 1 and sent[0]["model"] == "other-model"
+    assert not any("CACHEGUARD" in str(m["content"]) for m in sent[0]["messages"])

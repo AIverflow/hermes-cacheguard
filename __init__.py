@@ -1,18 +1,15 @@
-"""cacheguard — warn or block before sending a large context after a pause.
+"""cacheguard — measure why the prompt cache was lost, and stop a message after a model or provider change.
 
-The first API call of each turn is guarded using context-size and idle-time
-thresholds. Cache availability is unknown before the provider call; the block text
-shows only how often the cache was lost after similar pauses before. In block mode,
-the pre_llm_call hook stops the message; the user sends it with /retry or sends it again.
+Every call is recorded; with mode on, the result line after a reply says how many tokens were
+rebilled and why. A message is stopped after a real model change (pre_llm_call hook) or a
+provider change (llm_execution middleware); the user sends it with /retry or sends it again.
 
-Works in the Hermes CLI and in the gateway.
+Works in the Hermes CLI, the desktop app and the gateway.
 Bot Chat is left alone when it runs as a one-shot (`-c NAME -Q`). In a messaging chat it is a normal gateway chat.
 
-The llm_execution middleware reads normalized usage from every response, with
-no extra provider calls, and keeps a journal row only for a chat call after a
-pause of 1 minute or more (no session ID in it). /cacheguard shows historical call and cold counts
-per provider/model and idle range. Cold is a low-reuse classification, not
-proof that a cache expired.
+The llm_execution middleware reads the usage of every reply (no extra provider call) and records a
+chat call after a pause of 1 minute or more, a model or request change, or a lost cache. /cacheguard
+shows the tokens rebilled by cause and how often the cache was lost by pause.
 
 Observations live in <hermes home>/cacheguard/observations.jsonl.
 Plugin failures allow the provider call to proceed.
@@ -49,12 +46,16 @@ def register(ctx: Any) -> None:
         ctx.register_hook("pre_llm_call", guard._on_pre_llm_call)
     except Exception as exc:
         health._H["checks"]["pre_llm_call"] = (False, f"{type(exc).__name__}: {exc}")
+    try:  # only to name a compaction: a Hermes without it loses nothing else
+        ctx.register_hook("post_compaction", guard._on_post_compaction)
+    except Exception:
+        pass
     try:
         ctx.register_command(
             "cacheguard",
             commands._cmd_entry,
-            description="Show cacheguard status. 'setup' and 'set' change settings; 'reset' clears saved history.",
-            args_hint="[help | all | <model> | setup <all|cli|desktop|gateway|model> <mode> [pause_m] [size_k] | set <name> <value> | set model <pause_m|size_k|mode|reset> [value] | reset]",
+            description="Show cacheguard status. 'set' changes settings; 'reset' clears cacheguard's stats.",
+            args_hint="[help | all | <model> | set ... | reset]",
         )
     except Exception:
         pass

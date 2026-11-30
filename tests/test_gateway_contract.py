@@ -1,4 +1,4 @@
-"""Live checks against the installed Hermes: its plugin loader, and a block then /retry through its gateway runner."""
+"""Live checks against the installed Hermes: its plugin loader, and a model-change block then /retry through its gateway runner."""
 import json
 import os
 import shutil
@@ -50,7 +50,7 @@ def test_gateway_block_then_retry_or_resend(hermes_python, make_hermes_home, fak
     """Real gateway runner, real agent, fake provider: a blocked message never reaches the provider,
     /retry or the same text again sends it once, and the sent request carries no BLOCKED text."""
     from e2e_support import RUNNER
-    home = make_hermes_home(gateway="block")
+    home = make_hermes_home()
     result = subprocess.run([hermes_python, "-I", str(RUNNER), "script", str(Path(__file__).resolve()), "retry"],
                             env=home.env(GATEWAY_ALLOW_ALL_USERS="true"), text=True, capture_output=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -72,7 +72,7 @@ def run_retry_scenario():
     from types import SimpleNamespace
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from e2e_support import age_sessions
+    from e2e_support import switch_model
     from gateway.config import GatewayConfig, Platform
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner
@@ -98,15 +98,15 @@ def run_retry_scenario():
         async def say(text):
             return await runner._handle_message(MessageEvent(text=text, source=origin, message_id='m'))
 
-        async def after_pause(text):  # the cache lifetime is over: a large message is blocked
-            age_sessions(home)
+        async def after_switch(text):  # the chat last asked for another model: a large message is blocked
+            switch_model(home)
             return await say(text)
 
         assert await say('first' + PAD) == 'pong'
-        blocked = await after_pause('second' + PAD)
+        blocked = await after_switch('second' + PAD)
         assert blocked.startswith('[CACHEGUARD] BLOCKED · ') and '/retry' in blocked, blocked
         assert await say('/retry') == 'pong'
-        assert (await after_pause('third' + PAD)).startswith('[CACHEGUARD] BLOCKED · ')
+        assert (await after_switch('third' + PAD)).startswith('[CACHEGUARD] BLOCKED · ')
         assert await say('third' + PAD) == 'pong'
         print('RETRY SCENARIO VERIFIED')
 
@@ -133,7 +133,7 @@ def run_plugin_contract():
             if (ROOT / name).exists():
                 shutil.copy2(ROOT / name, plugin_dir / name)
         home = Path(os.environ['HERMES_HOME'])
-        (home/'config.yaml').write_text('plugins:\n  entries:\n    cacheguard:\n      settings:\n        cli: block\n        gateway: block\n        display_on_success: true\n        pause_m: 5\n        size_k: 20\n')
+        (home/'config.yaml').write_text('plugins:\n  entries:\n    cacheguard:\n      settings:\n        mode: "on"\n        block_model_change: true\n')
 
         from hermes_cli.plugin_dev import doctor_plugin
         from hermes_cli.plugin_validate import validate_plugin_dir
@@ -190,27 +190,26 @@ def run_plugin_contract():
             platform='cli',model='fixture',provider='local',api_mode='chat_completions',
             api_call_count=1,api_request_id='detached-contract:review-fork:turn:api:1') is response
         after = plugin.storage._get_session(detached_sid)
-        assert after.pop('cache_touch_ts') > before['last_api_ts'] and after == before
+        assert after == before
         assert len(plugin.storage._load_observations()) == rows_before  # detached calls write no row
         print('INSTALLED DETACHED TASK ISOLATION VERIFIED')
 
         manager.unload()
         manager._load_plugin(manifests[0])
         plugin = manager._plugins[manifests[0].key or manifests[0].name].module
-        saved = plugin.commands._cmd_show('setup all block 1 2')
+        saved = plugin.commands._cmd_show('set mode log')
         assert 'could not write' not in saved and 'saved to config' in saved
         from hermes_cli.config import read_raw_config
         settings = read_raw_config()['plugins']['entries']['cacheguard']['settings']
-        assert settings['pause_m'] == 1 and settings['size_k'] == 2
+        assert settings['mode'] == 'log'
         manager.unload()
         manager._load_plugin(manifests[0])
         plugin = manager._plugins[manifests[0].key or manifests[0].name].module
-        cfg = plugin.config._cfg()
-        assert cfg['cli'] == 'block' and cfg['pause_m'] == 1 and cfg['size_k'] == 2
+        assert plugin.config._cfg()['mode'] == 'log'
         before = (home / 'config.yaml').read_bytes()
         for _ in range(3):
             report = plugin.commands._cmd_show()
-            assert 'pause 1 minute' in report and 'size 2k' in report
+            assert 'mode log' in report
         assert (home / 'config.yaml').read_bytes() == before
         manager.unload()
         print('INSTALLED SETUP PERSISTENCE VERIFIED')

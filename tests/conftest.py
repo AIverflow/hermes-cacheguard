@@ -1,7 +1,6 @@
 """Fakes for the Hermes modules the plugin imports lazily; no Hermes install needed."""
 import importlib.util
 import os
-import re
 import sqlite3
 import sys
 import time
@@ -46,6 +45,7 @@ class Env:
         self.home = home
         self.plugin = plugin
         self.settings = {}        # plugins.entries.cacheguard.settings
+        self.hermes_config = {}   # the rest of Hermes' config.yaml (fallback chain, voice model, providers)
         self.posted = []          # texts given to ctx.post_message
         self.post_ok = True       # False: post_message returns ok=False; an Exception: it raises
 
@@ -60,13 +60,6 @@ class Env:
     @property
     def notices(self):  # one-off notices waiting to be posted (reasons, without the prefix)
         return list(self.plugin._H["pending_notices"])
-
-    def warned(self, sid="s1"):
-        """The warn-mode marker (or the queued result line carrying it), else None."""
-        if sid in self.plugin._WARNED:
-            return self.plugin._WARNED[sid]
-        note = self.plugin._PENDING.get(sid)
-        return note if note and re.match(r"CGUARD \d\d:\d\d (WARN|OK) ", note) else None
 
     def db(self):
         con = sqlite3.connect(self.home / "state.db")
@@ -163,6 +156,22 @@ def env(tmp_path, monkeypatch):
         "agent.usage_pricing": _mod("agent.usage_pricing", normalize_usage=normalize),
         "hermes_constants": _mod("hermes_constants", get_hermes_home=lambda: tmp_path),
         "hermes_cli": _mod("hermes_cli"),
+        # The parts of Hermes that say which providers it may pick by itself.
+        "hermes_cli.config": _mod("hermes_cli.config", load_config=lambda: e.hermes_config,
+                                  get_compatible_custom_providers=lambda cfg: [
+                                      {"name": k, **v} for k, v in (cfg.get("providers") or {}).items()]),
+        "hermes_cli.fallback_config": _mod("hermes_cli.fallback_config",
+                                           get_fallback_chain=lambda cfg: list(cfg.get("fallback_providers") or [])),
+        # like Hermes: raises for a name it does not know
+        "hermes_cli.auth": _mod("hermes_cli.auth",
+                                resolve_provider=lambda n: {"google": "gemini", "backup": "backup"}[n]),
+        "hermes_cli.model_normalize": _mod("hermes_cli.model_normalize",
+                                           normalize_model_for_provider=lambda m, p: {"nickname": "m1"}.get(m, m)),
+        "hermes_cli.providers": _mod("hermes_cli.providers",
+                                     normalize_provider=lambda n: {"claude": "anthropic"}.get(n.lower(), n.lower())),
+        "hermes_cli.runtime_provider_custom": _mod(
+            "hermes_cli.runtime_provider_custom",
+            expand_direct_api_alias=lambda p, url: ("custom", url or "https://api.openai.com/v1") if p == "openai" else (p, url)),
         "hermes_cli.middleware": _mod("hermes_cli.middleware", VALID_MIDDLEWARE={"llm_execution", "llm_request"}),
         "hermes_cli.plugins": _mod("hermes_cli.plugins", VALID_HOOKS={"transform_llm_output", "pre_llm_call"}),
     }
@@ -313,7 +322,7 @@ def make_hermes_home(fake_provider):
 @pytest.fixture
 def webui(hermes_python, make_hermes_home):
     from e2e_support import WebUI
-    home = make_hermes_home(desktop="block")  # the web UI is in the desktop group
+    home = make_hermes_home()
     ui = WebUI(hermes_python, home)
     ui.home = home
     yield ui

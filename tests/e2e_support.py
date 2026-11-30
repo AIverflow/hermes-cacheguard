@@ -55,11 +55,17 @@ def age_sessions(home, seconds=120):
     """Make every saved chat in this Hermes home look `seconds` older, so the next call comes after a real pause."""
     for path in (home / "cacheguard" / "sessions").glob("*.json"):
         rec = json.loads(path.read_text())
-        for key in ("last_api_ts", "cache_touch_ts"):
-            if isinstance(rec.get(key), (int, float)):
-                rec[key] -= seconds
-        if isinstance(rec.get("guard_sends"), dict):  # the cooldown after a sent message
-            rec["guard_sends"] = {k: v - seconds for k, v in rec["guard_sends"].items()}
+        if isinstance(rec.get("last_api_ts"), (int, float)):
+            rec["last_api_ts"] -= seconds
+        path.write_text(json.dumps(rec))
+
+
+def switch_model(home):
+    """Make every saved chat in this Hermes home look as if it last asked for another model, so the next
+    message is a real model switch (the gateway runner has no simple way to send `/model` here)."""
+    for path in (home / "cacheguard" / "sessions").glob("*.json"):
+        rec = json.loads(path.read_text())
+        rec.update(model="custom/previous-model", asked_model="previous-model")
         path.write_text(json.dumps(rec))
 
 
@@ -146,7 +152,6 @@ class HermesHome:
         self.write_config(**settings)
 
     def write_config(self, **settings):
-        settings = {"pause_m": 1, "size_k": 0.1, **settings}
         lines = ["model:", "  default: fake-model", "  provider: custom", f"  base_url: {self.provider_url}",
                  "  api_key: fake-key", "plugins:", "  enabled: [cacheguard]", "  entries:", "    cacheguard:",
                  "      settings:"]

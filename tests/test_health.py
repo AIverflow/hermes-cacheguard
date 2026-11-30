@@ -8,30 +8,22 @@ from conftest import (
 
 
 def test_config_degraded_status_survives_health_refresh(env, monkeypatch):
-    env.config["pause_m"] = "bad"
+    env.config["mode"] = "bad"
     env.plugin._cfg()
-    monkeypatch.setattr(env.plugin, "_health", lambda: {
-        name: (True, "") for name in ("config_api", "hermes_version")
-    })
+    monkeypatch.setattr(env.plugin, "_health", lambda: {name: (True, "") for name in ("config_api",)})
     env.plugin._run_health()
     assert "health: degraded" in env.plugin._health_text()
 
 
-def test_newer_hermes_alone_is_not_degraded(env, monkeypatch):
-    # A version gap is information; only a failed real check makes the plugin degraded.
-    import importlib.metadata
-
-    monkeypatch.setattr(importlib.metadata, "version", lambda _name: "9.0.0")
-    monkeypatch.setattr(env.plugin, "_tested_version", lambda: "0.21.5")
-    ok, detail = env.plugin._health()["hermes_version"]
-    assert ok and detail == "9.0.0 (tested 0.21.5)"
+def test_health_has_no_version_entry(env):
+    assert "hermes_version" not in env.plugin._health()
 
 
 def test_without_set_config_health_says_so(env, monkeypatch):
     monkeypatch.delattr(env.plugin._CTX, "set_config")
     env.plugin._run_health()
     assert env.plugin._HEALTH_EFFECTS["set_config"] in env.notices
-    assert "set_config: missing or changed" in env.plugin._health_text()
+    assert "[set_config: missing or changed]" in env.plugin._health_text()
 
 
 def test_health_notices_show_no_internal_names(env):
@@ -143,7 +135,7 @@ def test_each_new_health_check_is_listed_and_detects_a_rename(env, monkeypatch, 
 def test_renamed_symbol_prints_a_degraded_line_and_the_message_is_still_sent(env, monkeypatch):
     monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: sym != "normalize_usage")
     env.plugin._run_health()
-    assert any(line.endswith("cacheguard cannot read cache numbers: results may be missing.") for line in env.notices)
+    assert any(line.endswith("cacheguard: cannot read cache numbers.") for line in env.notices)
     assert not any("degraded" in line or "usage_api" in line for line in env.notices)
     _out, called, _sentinel = run_middleware(env, request={"messages": [{"role": "user", "content": "hi"}], "tools": []})
     assert called is True
@@ -157,3 +149,26 @@ def test_cron_run_check_reads_the_context_and_fails_open(env, monkeypatch):
     assert env.plugin._in_cron_run() is False  # a missing answer is "not cron", never an error
     env.plugin._CTX = None
     assert env.plugin._in_cron_run() is False
+
+
+@pytest.mark.parametrize("symbol", ["load_config", "get_compatible_custom_providers", "get_fallback_chain",
+                                    "normalize_provider", "expand_direct_api_alias", "normalize_model_for_provider",
+                                    "resolve_provider"])
+def test_health_checks_what_the_provider_block_reads(env, monkeypatch, symbol):
+    monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: True)
+    assert env.plugin._health()["provider_routes"][0] is True
+    monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: sym != symbol)
+    assert env.plugin._health()["provider_routes"][0] is False
+    env.plugin._run_health()
+    assert env.plugin._HEALTH_EFFECTS["provider_routes"] in env.notices
+
+
+def test_health_checks_the_hermes_switch_note(env, tmp_path, monkeypatch):
+    note = tmp_path / "mixin.py"
+    note.write_text('NOTE = f"[Note: model was just switched from {a} to {b} "\n')
+    monkeypatch.setattr(env.plugin, "_module_file", lambda module: note)
+    assert env.plugin._health()["switch_note"] == (True, "")
+    note.write_text("NOTE = 'something else'\n")
+    assert env.plugin._health()["switch_note"][0] is False
+    env.plugin._run_health()
+    assert env.plugin._HEALTH_EFFECTS["switch_note"] in env.notices

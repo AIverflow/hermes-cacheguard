@@ -37,10 +37,11 @@ def test_report_uses_seven_fixed_idle_buckets_and_excludes_short_pauses(env):
 def test_report_cells_are_counts_with_no_percent(env):
     env.plugin._load_observations = lambda: [observation(ts=i) for i in range(25)]
     out = env.plugin._cmd_show("all")
-    assert "0/25" in out and "%" not in out
+    row = next(ln for ln in out.splitlines() if ln.startswith("p/m "))
+    assert "0/25" in row and "%" not in row
     env.plugin._load_observations = lambda: [observation(ts=i) for i in range(9)]
-    out = env.plugin._cmd_show("all")
-    assert "0/9" in out and "%" not in out
+    row = next(ln for ln in env.plugin._cmd_show("all").splitlines() if ln.startswith("p/m "))
+    assert "0/9" in row and "%" not in row
 
 
 def test_bucket_boundaries_count_each_call_in_one_column(env):
@@ -112,7 +113,6 @@ def test_twelve_zero_reads_never_show_a_full_loss(env):
     assert not any(r['evaluable'] for r in env.plugin.evaluate_observations(rows))
     cells = env.plugin._cold_cells(env.plugin.evaluate_observations(rows))
     assert sum(c['calls'] for c in cells.get('p/m', [])) == 0
-    assert env.plugin._cold_counts('p/m', 600) is None
     assert '100%' not in env.plugin._cmd_show('all')
 
 
@@ -166,9 +166,11 @@ def test_no_usable_observations_says_why(env):
     assert 'nothing counted yet' in out
 
 
-def test_header_shows_effective_desktop_value(env):
-    env.settings.update(cli='block')  # desktop has its own mode: default warn
-    assert env.plugin._cmd_show().splitlines()[0].startswith('cacheguard  ·  cli block  ·  desktop warn  ·  ')
+def test_header_shows_both_settings_and_hides_the_block_in_log_mode(env):
+    env.settings.update(mode='on', block_model_change=False)
+    assert env.plugin._cmd_show().splitlines()[0].startswith('cacheguard  ·  mode on  ·  block_model_change off  ·  ')
+    env.settings.update(mode='log')
+    assert env.plugin._cmd_show().splitlines()[0].startswith('cacheguard  ·  mode log  ·  ') and 'block_model_change' not in env.plugin._cmd_show().splitlines()[0]
 
 
 def test_header_counts_calls_recorded_and_in_table(env):
@@ -186,10 +188,10 @@ def test_header_without_table_says_only_calls_recorded(env):
     assert out.splitlines()[0].endswith('3 measured pauses') and 'calls recorded' not in out
 
 
-def test_setup_hint_echoes_current_settings(env):
-    env.settings.update(pause_m=10, size_k=30)
-    out = env.plugin._cmd_show()
-    assert 'setup all block 10 30' in out and 'after a 10 minute pause, size over 30k tokens' in out
+def test_summary_has_no_setup_hint_and_no_old_settings_line(env):
+    lines = env.plugin._cmd_show().splitlines()
+    assert lines[1] == 'help: /cacheguard help'
+    assert not any(word in line for line in lines for word in ('setup', 'pause_m', 'size_k', 'tiny_block', 'journal_rows'))
 
 
 def test_rebilled_count_is_capped_by_what_was_sent(env):
@@ -197,7 +199,7 @@ def test_rebilled_count_is_capped_by_what_was_sent(env):
     verdict = env.plugin.evaluate_observations(rows)[0]
     assert verdict['evaluable'] and verdict['cold']
     assert verdict['miss_delta'] <= 94999
-    assert "95k rebilled" in env.plugin._outcome_text(verdict)
+    assert env.plugin._lost_tokens(verdict) == ("pause", verdict['miss_delta'])
 
 
 def _journal_path(env):
@@ -293,13 +295,13 @@ def test_suggested_pause_needs_twenty_calls(env):
     assert env.plugin._suggested_pause([(300.0 + i, False) for i in range(20)]) == "5m+"
 
 
-def test_cacheguard_table_has_the_suggested_column(env):
+def test_cacheguard_table_has_the_ttl_column(env):
     spec = [(300 + 20 * i, False) for i in range(30)] + [(3000 + i, True) for i in range(10)]
     rows = _gap_rows(spec) + _gap_rows([(400, False)] * 3, model="p/few")[3:]
     env.plugin._load_observations = lambda: rows
     out = env.plugin._cmd_show("all")
     table = [ln for ln in out.splitlines() if ln.startswith(("model", "p/m", "p/few"))]
-    assert table[0].rstrip().endswith("suggested")
+    assert table[0].rstrip().endswith("TTL 10%") and "suggested" not in table[0]
     by_model = {ln.split()[0]: ln.split()[-1] for ln in table[1:]}
     assert by_model == {"p/m": "14m", "p/few": "—"}
     assert len({len(ln) for ln in table}) == 1  # same right-justified width
@@ -325,13 +327,14 @@ def _recent(**kwargs):
 def _cause_lines(out):
     lines = out.splitlines()
     start = lines.index("Tokens rebilled, last 30 days")
-    return lines[start:]
+    end = lines.index("Cache lost after a pause, by pause length (all recorded calls)")
+    return [line for line in lines[start:end] if line and line != "```"]
 
 
 def test_cause_section_splits_rewrite_and_sums_tokens(env):
     rows = [
-        _recent(model="p/a", prompt=100000, read=10000, expected=100000),  # pause: 90k lost
-        _recent(model="p/b", prompt=50000, read=5000, expected=50000),  # pause: 45k lost
+        _recent(model="p/a", gap=3600, prompt=100000, read=10000, expected=100000),  # pause: 90k lost
+        _recent(model="p/b", gap=600, prompt=50000, read=5000, expected=50000),  # pause (pause_m): 45k lost
         _recent(prompt=100000, read=99000, expected=100000),  # pause, cache kept: not counted
         _recent(cause="rewrite", prompt=80000, read=10000, expected=80000),  # same size: context changed
         _recent(cause="rewrite", prompt=40000, read=2000, expected=100000),  # shrank: compaction
@@ -347,8 +350,12 @@ def test_cause_section_splits_rewrite_and_sums_tokens(env):
     assert by_cause == {
         "pause": ["2", "135k", "90k", "p/a"],
         "context changed": ["1", "70k", "70k", "p/m"],
-        "compaction": ["1", "38k", "38k", "p/m"],
-        "model switch": ["1", "30k", "30k", "p/c"],
+        "tools changed": ["0", "0", "—"],
+        "system changed": ["0", "0", "—"],
+        "reasoning changed": ["0", "0", "—"],
+        "messages changed": ["0", "0", "—"],
+        "Hermes compacted": ["1", "38k", "38k", "p/m"],
+        "model changed": ["1", "30k", "30k", "p/c"],
         "total": ["5", "273k"],
     }
 
@@ -364,14 +371,14 @@ def test_cause_section_keeps_the_last_30_days_and_the_model_filter(env):
     assert by_cause["context changed"] == ["1", "50k", "50k", "p/a"]
 
 
-def test_cause_section_counts_a_change_after_a_long_pause_as_the_pause(env):
+def test_cause_section_files_a_change_after_a_long_pause_under_its_cause(env):
     rows = [_recent(cause="model_switch", gap=4 * 3600, prompt=60000, read=0, expected=None),
             _recent(cause="rewrite", gap=599, prompt=50000, read=0, expected=50000)]
     env.plugin._load_observations = lambda: rows
     by_cause = {ln[:17].strip(): ln[17:].split() for ln in _cause_lines(env.plugin._cmd_show())[2:]}
-    assert by_cause["pause"] == ["1", "60k", "60k", "p/m"]  # pause_m is 10 minutes
+    assert by_cause["pause"] == ["0", "0", "—"]
     assert by_cause["context changed"] == ["1", "50k", "50k", "p/m"]
-    assert by_cause["model switch"] == ["0", "0", "—"]
+    assert by_cause["model changed"] == ["1", "60k", "60k", "p/m"]
 
 
 def test_cause_section_small_shrink_is_context_changed_not_compaction(env):
@@ -380,9 +387,63 @@ def test_cause_section_small_shrink_is_context_changed_not_compaction(env):
     env.plugin._load_observations = lambda: rows
     by_cause = {ln[:17].strip(): ln[17:].split() for ln in _cause_lines(env.plugin._cmd_show())[2:]}
     assert by_cause["context changed"][:2] == ["1", "90k"]
-    assert by_cause["compaction"][:2] == ["1", "60k"]
+    assert by_cause["Hermes compacted"][:2] == ["1", "60k"]
+
+
+def test_cause_section_files_a_row_with_a_part_under_that_part(env):
+    rows = [_recent(cause="rewrite", prompt=size, read=0, expected=200000, gap=20) | {"part": part}  # a big shrink
+            for size, part in [(11000, "tools"), (12000, "system"), (13000, "messages"), (14000, "compaction"),
+                               (15000, "reasoning")]]
+    env.plugin._load_observations = lambda: rows
+    lines = _cause_lines(env.plugin._cmd_show("all"))
+    assert [(line[:17].strip(), line[17:].split()[:2]) for line in lines[2:]] == [
+        ("pause", ["0", "0"]), ("tools changed", ["1", "11k"]), ("system changed", ["1", "12k"]),
+        ("reasoning changed", ["1", "15k"]), ("messages changed", ["1", "13k"]), ("Hermes compacted", ["1", "14k"]),
+        ("model changed", ["0", "0"]), ("total", ["5", "65k"])]  # no "context changed" nor "unexplained" line
+
+
+def test_cause_section_files_a_context_change_after_a_long_pause_as_context_changed(env):
+    env.plugin._load_observations = lambda: [
+        _recent(cause="rewrite", gap=3600, prompt=50000, read=0, expected=50000) | {"part": "tools"},
+        _recent(cause="rewrite", gap=3600, prompt=60000, read=0, expected=60000)]
+    by_cause = {ln[:17].strip(): ln[17:].split() for ln in _cause_lines(env.plugin._cmd_show())[2:]}
+    assert by_cause["pause"][0] == "0" and by_cause["tools changed"][0] == "1" and by_cause["context changed"][0] == "1"
+
+
+def test_cause_section_comes_before_the_pause_table(env):
+    env.plugin._load_observations = lambda: [_recent(cause="rewrite", prompt=50000, read=0, expected=50000)]
+    out = env.plugin._cmd_show("all")
+    assert out.index("Tokens rebilled, last 30 days") < out.index("Cache lost after a pause, by pause length (all recorded calls)")
+
+
+def test_cause_section_files_a_loss_after_a_short_pause_as_unexplained(env):
+    rows = [_recent(gap=20, prompt=50000, read=1000, expected=50000),
+            _recent(gap=59, prompt=60000, read=1000, expected=60000),  # under 60 s
+            _recent(gap=300, prompt=40000, read=1000, expected=40000),  # 5 minutes: a pause
+            _recent(gap=20, prompt=40000, read=39000, expected=40000)]  # kept: not counted
+    env.plugin._load_observations = lambda: rows
+    lines = _cause_lines(env.plugin._cmd_show("all"))
+    names = [line[:17].strip() for line in lines[2:]]
+    assert names[-3:] == ["unexplained", "model changed", "total"]
+    by_cause = {line[:17].strip(): line[17:].split()[:2] for line in lines[2:]}
+    assert by_cause["unexplained"] == ["2", "108k"] and by_cause["pause"] == ["1", "39k"]
 
 
 def test_cause_section_is_left_out_without_a_recent_loss(env):
     env.plugin._load_observations = lambda: [_recent(), observation(prompt=100, read=0, cause="rewrite")]
     assert "Tokens rebilled" not in env.plugin._cmd_show("all")
+
+
+def test_an_old_journal_gives_the_same_totals_with_causes_named(env):
+    # Rows an older version wrote (with identifiers, changes after a long pause that it filed as `pause`).
+    # The totals do not move; the counts move from `pause` to the named cause.
+    old = {"session_id": "x", "api_request_id": "r", "task_id": "x"}
+    rows = [*_warmup(),  # earlier reads, so a zero read is judged
+            _recent(cause="rewrite", gap=3 * 3600, prompt=50000, read=0, expected=50000) | old,
+            _recent(cause="model_switch", gap=3 * 3600, prompt=60000, read=0, expected=None) | old,
+            _recent(gap=3 * 3600, prompt=40000, read=0, expected=40000) | {"cause": None}]
+    env.plugin._load_observations = lambda: rows
+    by_cause = {ln[:17].strip(): ln[17:].split() for ln in _cause_lines(env.plugin._cmd_show("all"))[2:]}
+    assert by_cause["total"][:2] == ["3", "150k"]
+    assert by_cause["pause"][:2] == ["1", "40k"]
+    assert by_cause["context changed"][:2] == ["1", "50k"] and by_cause["model changed"][:2] == ["1", "60k"]

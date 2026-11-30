@@ -1,7 +1,8 @@
-"""Settings, paths and the platform table: what cacheguard reads from its config and from the call."""
+"""Settings, paths and the platform check: what cacheguard reads from its config and from the call."""
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 from pathlib import Path
@@ -10,18 +11,18 @@ from typing import Any
 from . import health
 
 DEFAULTS: dict[str, Any] = {
-    "cli": "warn",  # terminal, editor
-    "desktop": "warn",  # desktop app, web UI
-    "gateway": "off",  # Telegram and other messaging chats
-    "display_on_success": False,  # show the result line when the cache was kept (loss and unknown always show)
-    "block_images": False,  # also block a message with an image (it must then be attached again)
-    "tiny_block": False,  # one short BLOCKED line instead of three
-    "size_k": 20,  # thousands of tokens
-    "pause_m": 10,
-    "journal_rows": 10000,  # most calls kept in the journal (a count, not days)
-    "chat_files": 200,  # most chat tracking files kept, newest first
-    "models": [],  # lines {model: provider/model, pause_m, size_k, mode} that replace the global values for one model
+    "mode": "on",  # log: record only. on: also show the result line and block a model or provider change
+    "block_model_change": True,  # with mode on: stop a message after a model or provider change
 }
+_MODES = ("log", "on")
+_JOURNAL_ROWS = 10000  # most calls kept in the journal (a count, not days)
+_CHAT_FILES = 200  # most chat tracking files kept, newest first
+# Settings of 0.7.0 and before: mapped in memory to the two settings above while those are absent, never written.
+_OLD_GROUPS = ("cli", "desktop", "gateway")
+_OLD_KEYS = (*_OLD_GROUPS, "pause_m", "size_k", "models", "display_on_success", "block_images", "tiny_block",
+             "journal_rows", "chat_files")
+_OLD_SETTINGS_NOTICE = "cacheguard: old settings read: see /cacheguard"  # posted as `CGUARD old settings read: ...` (41 characters)
+_OLD_SETTINGS_FLAG = "old_settings_told"  # in the state dir: the notice was posted once for this profile
 
 
 _PREFIX = "[CACHEGUARD]"  # the ONE prefix of every line cacheguard adds to a chat
@@ -30,7 +31,7 @@ _WITHHELD = "[Message withheld: a pre_llm_call policy hook blocked it.]"  # Herm
 _POST_PREFIX = "CGUARD"  # prefix of the short posted notices (the TUI status bar cuts them at ~45 characters)
 
 
-_MIN_PAUSE_S = 60  # shorter pauses (tool calls, quick follow-ups) say nothing about the cache: not kept in the journal
+_MIN_PAUSE_S = 60  # shorter pauses (tool calls, quick follow-ups) stay out of the pause table
 _CAP = 64  # most entries any per-session or per-chat dict of this plugin keeps
 
 
@@ -44,9 +45,7 @@ def _put_capped(table: dict[Any, Any], key: Any, value: Any) -> Any:
     return dropped
 
 
-# The one platform table. Unknown platforms count as messaging (gateway).
-_CLI_PLATFORMS = frozenset({"cli", "tui", "local", "acp"})
-_DESKTOP_PLATFORMS = frozenset({"desktop", "webui"})
+# Platforms with no one to answer or read.
 _UNATTENDED_PLATFORMS = frozenset({"cron", "kanban", "subagent", "curator", "api_server", "webhook", "msgraph_webhook"})
 
 
@@ -72,39 +71,6 @@ def _is_unattended(payload: dict[str, Any]) -> bool:
     return _in_cron_run()
 
 
-def _is_cli_or_desktop(payload: dict[str, Any]) -> bool:
-    """True for the terminal and the desktop app (they have a screen), false for chat platforms."""
-    return _platform(payload) in _CLI_PLATFORMS | _DESKTOP_PLATFORMS
-
-
-def _surface_mode(payload: dict[str, Any], cfg: dict[str, Any]) -> Any:
-    if _platform(payload) in _DESKTOP_PLATFORMS:
-        return cfg["desktop"]
-    return cfg["cli"] if _is_cli_or_desktop(payload) else cfg["gateway"]
-
-
-_MODES = ("off", "warn", "block")
-
-
-def _model_cfg(cfg: dict[str, Any], model_key: str) -> dict[str, Any]:
-    """The settings for one model: a copy of cfg with its line applied (cfg itself when it has none).
-
-    The line's mode replaces the mode of every group, except a group that is off: off wins on both sides.
-    """
-    line = next((x for x in cfg.get("models") or [] if x["model"] == model_key), None)
-    if line is None:
-        return cfg
-    out = dict(cfg)
-    for key in ("pause_m", "size_k"):
-        if key in line:
-            out[key] = line[key]
-    if "mode" in line:
-        for group in ("cli", "desktop", "gateway"):
-            if out[group] != "off":
-                out[group] = line["mode"]
-    return out
-
-
 def _finite_number(value: Any) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
@@ -114,55 +80,36 @@ def _finite_number(value: Any) -> bool:
         return False
 
 
-def _valid_number(name: str, value: Any) -> bool:
-    """The one rule for pause_m and size_k, in config.yaml and in `/cacheguard set`."""
-    if not _finite_number(value):
-        return False
-    if name == "pause_m":
-        return value >= 1 and math.isfinite(float(value) * 60)
-    return 0 <= value <= 2000  # size_k: thousands of tokens
-
-
 def _pause_parts(gap_s: float) -> tuple[int, str]:
-    """A pause as (count, unit): seconds up to 1 min, minutes up to 3 h, hours up to 2 d, then days."""
+    """A pause as (count, unit): seconds up to 1 min, minutes up to 1 h, hours up to 2 d, then days."""
     seconds = max(0, int(gap_s))
     if seconds < 60:
         return seconds, "second"
-    if seconds < 180 * 60:
+    if seconds < 3600:
         return seconds // 60, "minute"
     if seconds < 48 * 3600:
         return seconds // 3600, "hour"
     return seconds // 86400, "day"
 
 
-def _valid_count(value: Any) -> bool:
-    """The one rule for journal_rows and chat_files: a whole number, 1 or more."""
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+def _old_settings(get: Any) -> dict[str, Any] | None:
+    """The 0.7.0 settings found in config.yaml mapped to {mode, block_model_change}; None when it has none.
 
-
-def _pause_seconds(pause_m: Any) -> float:
-    return float(pause_m) * 60
-
-
-def _size_tokens(size_k: Any) -> int:
-    return round(float(size_k) * 1000)
-
-
-def _valid_model_line(line: Any) -> dict[str, Any] | None:
-    """A copy of one `models` line, or None when it is not valid. YAML reads an unquoted `off` as False."""
-    if not isinstance(line, dict) or not isinstance(line.get("model"), str) or "/" not in line["model"]:
+    any group block -> on; else any warn -> on without the block; else every group off -> log.
+    A group never set counts with its old default (cli and desktop warn, gateway off)."""
+    found = {key: get(key, None) for key in _OLD_KEYS}
+    if all(value is None for value in found.values()):
         return None
-    out = dict(line)
-    if out.get("mode") is False:
-        out["mode"] = "off"
-    for key, value in out.items():
-        if key == "mode":
-            ok = isinstance(value, str) and value in _MODES
-        else:
-            ok = key == "model" or (key in ("pause_m", "size_k") and _valid_number(key, value))
-        if not ok:
-            return None
-    return out
+    old_defaults = {"cli": "warn", "desktop": "warn", "gateway": "off"}
+    groups = ["off" if found[g] is False else (old_defaults[g] if found[g] is None else found[g])  # YAML reads off as False
+              for g in _OLD_GROUPS]
+    mode, block = "on", True
+    if "block" not in groups:
+        if "warn" in groups:
+            block = False
+        elif all(g == "off" for g in groups):
+            mode = "log"
+    return {"mode": mode, "block_model_change": block}
 
 
 def _cfg() -> dict[str, Any]:
@@ -172,38 +119,28 @@ def _cfg() -> dict[str, Any]:
         # plugins.entries.cacheguard.settings, written by `/cacheguard set`; Hermes reads it per call
         for key, default in DEFAULTS.items():
             cfg[key] = _CTX.get_config(key, default)
+        if _CTX.get_config("mode", None) is None and _CTX.get_config("block_model_change", None) is None:
+            old = _old_settings(_CTX.get_config)
+            if old is not None:  # mapped on every read; config.yaml is never rewritten
+                cfg.update(old)
+                with contextlib.suppress(Exception):
+                    if not (_state_dir() / _OLD_SETTINGS_FLAG).exists():
+                        health._notice(_OLD_SETTINGS_NOTICE)
     except Exception:
         cfg = dict(DEFAULTS)
-        errors.add("configuration unavailable; using defaults")
+        errors.add("cacheguard: config.yaml unreadable, defaults used.")
         _set_config_errors(errors)
         return cfg
-    for key in ("cli", "desktop", "gateway"):
-        if cfg[key] is False:  # YAML 1.1 reads an unquoted `off` as False
-            cfg[key] = "off"
-
-    def invalid(key: str) -> None:
-        cfg[key] = DEFAULTS[key]
-        errors.add(f"invalid {key}; using default")
-
-    for key in ("display_on_success", "block_images", "tiny_block"):
-        if not isinstance(cfg[key], bool):
-            invalid(key)
-    for key in ("cli", "desktop", "gateway"):
-        if not isinstance(cfg[key], str) or cfg[key] not in ("off", "warn", "block"):
-            invalid(key)
-    for key in ("pause_m", "size_k"):
-        if not _valid_number(key, cfg[key]):
-            invalid(key)
-    for key in ("journal_rows", "chat_files"):
-        if not _valid_count(cfg[key]):
-            invalid(key)
-    if not isinstance(cfg["models"], list):
-        invalid("models")
-    else:
-        lines = [_valid_model_line(line) for line in cfg["models"]]
-        if None in lines:
-            errors.add("invalid models line; ignored")
-        cfg["models"] = [line for line in lines if line is not None]
+    if cfg["mode"] is True:  # YAML 1.1 reads an unquoted `on` as True
+        cfg["mode"] = "on"
+    elif cfg["mode"] is False or cfg["mode"] == "off":  # there is no off: the least intrusive value
+        cfg["mode"] = "log"
+    if not isinstance(cfg["mode"], str) or cfg["mode"] not in _MODES:
+        cfg["mode"] = DEFAULTS["mode"]
+        errors.add("cacheguard: bad mode in config.yaml; using on.")
+    if not isinstance(cfg["block_model_change"], bool):
+        cfg["block_model_change"] = DEFAULTS["block_model_change"]
+        errors.add("cacheguard: bad block_model_change; using true.")
     _set_config_errors(errors)
     return cfg
 

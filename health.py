@@ -109,16 +109,6 @@ def _has_symbol(module: str, name: str) -> bool:
         return False
 
 
-def _tested_version() -> str:
-    try:
-        import re
-
-        m = re.search(r'^tested_hermes:\s*"?([0-9][^"\s]*)', (Path(__file__).parent / "plugin.yaml").read_text(), re.M)
-        return m.group(1) if m else ""
-    except Exception:
-        return ""
-
-
 def _health() -> dict[str, tuple[bool, str]]:
     """Cheap, offline checks of every Hermes surface this plugin leans on."""
     out: dict[str, tuple[bool, str]] = {}
@@ -144,36 +134,37 @@ def _health() -> dict[str, tuple[bool, str]]:
     check("llm_request", lambda: listed("hermes_cli.middleware", "VALID_MIDDLEWARE", "llm_request"))
     check("transform_llm_output", lambda: listed("hermes_cli.plugins", "VALID_HOOKS", "transform_llm_output"))
     check("pre_llm_call", lambda: listed("hermes_cli.plugins", "VALID_HOOKS", "pre_llm_call"))
+    check("provider_routes", lambda: has(
+        ("hermes_cli.config", "load_config"), ("hermes_cli.config", "get_compatible_custom_providers"),
+        ("hermes_cli.fallback_config", "get_fallback_chain"), ("hermes_cli.providers", "normalize_provider"),
+        ("hermes_cli.runtime_provider_custom", "expand_direct_api_alias"),
+        ("hermes_cli.model_normalize", "normalize_model_for_provider"),
+        ("hermes_cli.auth", "resolve_provider")))
+    check("switch_note", lambda: "model was just switched from" in (
+        _module_file("hermes_cli.cli_model_switch_mixin") or Path("/nonexistent")).read_text(errors="ignore"))
     check("usage_api", lambda: has(("agent.usage_pricing", "normalize_usage")))
     check("config_api", lambda: has(("hermes_constants", "get_hermes_home")))
     check("cron_execution", lambda: callable(getattr(config._CTX, "current_cron_execution", None)))
     check("single_query", lambda: has(("tools.approval_context", "_is_single_query_approval_context")))
     check("post_message", lambda: callable(getattr(config._CTX, "post_message", None)))
     check("set_config", lambda: callable(getattr(config._CTX, "set_config", None)))
-
-    # Information only: a newer Hermes is not a fault. The checks above catch real breakage.
-    try:
-        import importlib.metadata
-
-        cur = importlib.metadata.version("hermes-agent")
-    except Exception:
-        cur = "?"
-    out["hermes_version"] = (True, f"{cur} (tested {_tested_version() or '?'})")
     return out
 
 
 # One plain sentence per check, printed in the chat. The technical name and detail stay in
 # `/cacheguard` (health section) only.
 _HEALTH_EFFECTS = {
-    "usage_api": "cacheguard cannot read cache numbers: results may be missing.",
-    "llm_request": "cacheguard cannot block here: it only warns.",
-    "transform_llm_output": "no result lines.",
-    "pre_llm_call": "cacheguard cannot block here: it only warns.",
-    "cron_execution": "cacheguard may treat some cron runs as chats.",
-    "single_query": "with chat -q, cacheguard may block where it should only warn.",
-    "post_message": "cacheguard cannot show its lines in this Hermes.",
-    "set_config": "cacheguard cannot save settings in this Hermes.",
-    "middleware": "cacheguard is off: it could not start.",
+    "usage_api": "cacheguard: cannot read cache numbers.",
+    "llm_request": "cacheguard: cannot block any change here.",
+    "transform_llm_output": "cacheguard: no result lines in this Hermes.",
+    "provider_routes": "cacheguard: cannot block a provider change.",
+    "switch_note": "cacheguard: blocks may not name the new provider.",
+    "pre_llm_call": "cacheguard: cannot block a model change here.",
+    "cron_execution": "cacheguard: may treat some cron runs as chats.",
+    "single_query": "cacheguard: chat -q may block a model change.",
+    "post_message": "cacheguard: cannot show its lines in this Hermes.",
+    "set_config": "cacheguard: cannot save settings in this Hermes.",
+    "middleware": "cacheguard: off, it could not start.",
 }
 
 
@@ -185,9 +176,9 @@ def _run_health() -> None:
 
 
 def _health_text() -> str:
-    bad = [f"{k}: {d}" + (f" ({_HEALTH_EFFECTS[k]})" if k in _HEALTH_EFFECTS else "")
+    bad = [f"{_HEALTH_EFFECTS[k]} [{k}: {d}]" if k in _HEALTH_EFFECTS else f"{k}: {d}"
            for k, (ok, d) in _H["checks"].items() if not ok]
-    bad.extend(f"config: {reason}" for reason in sorted(_H["config_errors"]))
+    bad.extend(sorted(_H["config_errors"]))
     bad.extend(f"data: {reason}" for reason in sorted(_H["data_errors"]))
     if not bad:
         return ""

@@ -7,7 +7,7 @@ pytestmark = pytest.mark.e2e
 
 
 def test_cli_one_shot_quiet_sends_and_shows_no_cacheguard_lines(hermes_python, make_hermes_home, fake_provider):
-    home = make_hermes_home(cli="block")
+    home = make_hermes_home()
     first = home.cli(hermes_python, "chat", "-q", "hello", "-Q")
     out = first.stdout + first.stderr
     assert first.returncode == 0, out

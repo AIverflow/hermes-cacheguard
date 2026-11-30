@@ -85,13 +85,13 @@ def _write_json_atomic(path: Path, data: Any) -> None:
 
 
 def _sessions_housekeeping() -> None:
-    """Once per process: keep the newest `chat_files` session files, delete the older ones."""
+    """Once per process: keep the newest _CHAT_FILES session files, delete the older ones."""
     global _sessions_housekeeping_done
     if _sessions_housekeeping_done:
         return
     _sessions_housekeeping_done = True
     try:
-        limit = config._cfg()["chat_files"]
+        limit = config._CHAT_FILES
         files = []
         for f in _sessions_dir().glob("*.json"):
             try:
@@ -200,12 +200,15 @@ _TOKEN_FIELDS = ("prompt_tokens", "cache_read_tokens", "cache_write_tokens")
 
 
 def _old_unused_row(row: dict[str, Any]) -> bool:
-    """A row an older version wrote that nothing reads: a short pause, a background call (it had its own
-    task ID), or no pause at all. They go away with the normal trimming."""
+    """A row nothing reads: no pause at all, a background call of an older version (it had its own task ID),
+    or a short pause on a first call or on a row an older version wrote (it has the old identifiers: now a
+    short row is kept for its cause or its loss). They go away with the normal trimming."""
     gap, sid, task = row.get("gap_s"), row.get("session_id"), row.get("task_id")
     return (row.get("cause") == "auxiliary"
             or (isinstance(sid, str) and bool(sid) and isinstance(task, str) and bool(task) and task != sid)
-            or ("gap_s" in row and (gap is None or (config._finite_number(gap) and gap < config._MIN_PAUSE_S))))
+            or ("gap_s" in row and gap is None)
+            or (config._finite_number(gap) and gap < config._MIN_PAUSE_S
+                and (row.get("cause") == "start" or any(key in row for key in _OLD_ID_KEYS))))
 
 
 def _valid_observation(row: dict[str, Any]) -> bool:

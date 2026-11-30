@@ -1,90 +1,10 @@
-"""What the journal says: risk of a send, one observation per call, cold-cache verdicts and the pause table."""
+"""What the journal says: one observation per call, cold-cache verdicts and the pause table."""
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from . import config, guard, storage
-
-_IMAGE_TOKENS = 1500  # flat estimate per image; its base64 text is not what the provider bills
-
-
-def _strip_images(part: Any) -> tuple[Any, int]:
-    """Copy of `part` with image payload strings emptied, and how many images were found."""
-    if isinstance(part, list):
-        found = 0
-        out = []
-        for item in part:
-            item, n = _strip_images(item)
-            out.append(item)
-            found += n
-        return out, found
-    if not isinstance(part, dict):
-        return part, 0
-    found = 0
-    out = {}
-    for key, value in part.items():
-        if key == "image_url" and isinstance(value, str):
-            out[key], found = "", found + 1
-        elif key == "image_url" and isinstance(value, dict) and isinstance(value.get("url"), str):
-            out[key], found = {**value, "url": ""}, found + 1
-        elif key == "source" and isinstance(value, dict) and isinstance(value.get("data"), str):
-            out[key], found = {**value, "data": ""}, found + 1
-        else:
-            out[key], n = _strip_images(value)
-            found += n
-    return out, found
-
-
-def score_risk(session: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-    """Score current context size and idle gap without reading state or the clock."""
-    settings = payload.get("settings") or {}  # from config._cfg(): size_k and pause_m are valid
-    floor = config._size_tokens(settings.get("size_k", config.DEFAULTS["size_k"]))
-    window = config._pause_seconds(settings.get("pause_m", config.DEFAULTS["pause_m"]))
-
-    request = payload.get("request")
-    size = 0
-    if isinstance(request, dict):
-        messages = request.get("messages") or request.get("input") or []
-        tools = request.get("tools") or []
-        pieces = [messages, tools]
-        pieces.extend(value for value in (request.get("system"), request.get("instructions")) if value)
-        try:
-            chars = images = 0
-            for part in pieces:
-                part, n = _strip_images(part)
-                chars += len(json.dumps(part, ensure_ascii=False, default=str))
-                images += n
-            size = chars // 4 + images * _IMAGE_TOKENS
-        except Exception:
-            size = 0
-    historical = session.get("prompt_tokens")
-    if config._finite_number(historical) and historical >= 0:
-        size = max(size, int(historical))
-    tokens_at_risk = max(0, int(size))
-
-    now = payload.get("now")
-    last = session.get("last_api_ts")
-    # A stored time in the future (clock went back) tells nothing: pause unknown.
-    if not (config._finite_number(last) and last >= 0) or (config._finite_number(now) and last > now):
-        last = None
-    touched = session.get("cache_touch_ts")
-    if config._finite_number(touched) and config._finite_number(last) and touched > last and not (
-            config._finite_number(now) and touched > now):
-        last = touched
-    gap = None
-    if config._finite_number(now) and now >= 0 and config._finite_number(last) and last >= 0:
-        gap = max(0.0, float(now) - float(last))
-    return {
-        "tokens_at_risk": tokens_at_risk,
-        "factors": {
-            "gap_s": gap,
-            "window_crossed": gap is not None and gap >= window,
-            "floor_crossed": tokens_at_risk >= floor,
-        },
-    }
-
 
 _TRIM_TOLERANCE = 0.05  # a prompt this much smaller (or less) than the last is a trim, not a rewrite
 
@@ -107,13 +27,15 @@ def detect_observation(state: dict[str, Any], attempt: dict[str, Any]) -> dict[s
     read = attempt.get("cache_read_tokens")
     write = attempt.get("cache_write_tokens")
     usage_missing = prompt is None and read is None and write is None
+    changes = attempt.get("changes")  # guard._diff_fingerprints: {} nothing changed, None not compared
     if usage_missing:
         cause = "usage_missing"
     elif exact_session and (session.get("model") != model or session.get("api_mode") != api_mode):
         cause = "model_switch"
     elif not exact_session or previous is None:
         cause = "start"
-    elif attempt.get("prefix_changed") is True or prompt is not None and prompt < previous and previous - prompt > _TRIM_TOLERANCE * previous:  # the start of the chat is not what the last call sent
+    elif changes or (changes is None and prompt is not None and prompt < previous
+                     and previous - prompt > _TRIM_TOLERANCE * previous):  # no fingerprint: guessed from the size
         cause = "rewrite"
     else:
         cause = None
@@ -127,6 +49,7 @@ def detect_observation(state: dict[str, Any], attempt: dict[str, Any]) -> dict[s
     return {
         "ts": attempt.get("ts"), "model": model, "api_mode": api_mode, "gap_s": gap,
         "prompt_tokens": prompt, "cache_read_tokens": read, "cache_write_tokens": write, "prev_prompt_tokens": previous, "cause": cause,
+        **(changes or {}),
     }
 
 
@@ -165,7 +88,6 @@ def evaluate_observations(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                          and isinstance(expected, int) and not isinstance(expected, bool) and expected > 0
                          and isinstance(prompt, int) and not isinstance(prompt, bool) and prompt >= 0
                          and isinstance(read, int) and not isinstance(read, bool) and read >= 0)
-        comparable = evaluable
         needs_hits = 0  # cache reads still missing before this call (which read 0) can be judged
         if evaluable and read == 0:
             needs_hits = max(0, _WARMUP_HITS - positive_reads.get((model, mode), 0))
@@ -174,7 +96,7 @@ def evaluate_observations(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         cold = _cache_lost(delta, expected) if evaluable else None
         if evaluable:  # never report more rebilled than was sent
             delta = max(0, min(delta, min(expected, prompt) - read))
-        row.update(comparable=comparable, evaluable=evaluable, needs_hits=needs_hits, miss_delta=delta, cold=cold)
+        row.update(evaluable=evaluable, needs_hits=needs_hits, miss_delta=delta, cold=cold)
         result.append(row)
         if known_domain:
             value = source.get("cache_read_tokens")
@@ -185,37 +107,42 @@ def evaluate_observations(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 _CAUSE_WINDOW_S = 30 * 86400  # the per-cause table covers the last 30 days
-_CAUSE_NAMES = {"rewrite": "context changed", "model_switch": "model switch"}
-_COMPACT_SHRINK = 0.30  # a rewrite that shrank the prompt this much is a compaction (real ones shrink 55-75%)
+_CAUSE_NAMES = {"rewrite": "context changed", "model_switch": "model changed"}
+_PART_NAMES = {"tools": "tools changed", "system": "system changed", "reasoning": "reasoning changed",
+               "messages": "messages changed", "compaction": "Hermes compacted"}
+# For a rewrite row with no part: one that shrank the prompt this much is a compaction (real ones shrink 55-75%)
+_COMPACT_SHRINK = 0.30
 
 
-def _lost_tokens(row: dict[str, Any], pause_s: float) -> tuple[str, int] | None:
+def _lost_tokens(row: dict[str, Any]) -> tuple[str, int] | None:
     """(cause, tokens rebilled) of an evaluated row that lost the cache; None when it kept it,
-    cannot be judged, or reported no usage. A change after a pause of pause_s or more counts as
-    the pause: the cache was likely gone anyway."""
+    cannot be judged, or reported no usage. With no change seen, a pause under a minute is unexplained."""
     cause = row.get("cause")
     if cause is None:
-        return ("pause", row["miss_delta"]) if row.get("evaluable") and row.get("cold") else None
+        if not (row.get("evaluable") and row.get("cold")):
+            return None
+        short = config._finite_number(row.get("gap_s")) and row["gap_s"] < config._MIN_PAUSE_S
+        return "unexplained" if short else "pause", row["miss_delta"]
     reloaded = _reloaded_on_change(row)
     if cause not in _CAUSE_NAMES or reloaded is None or not _cache_lost(reloaded, row["prompt_tokens"]):
         return None
-    if config._finite_number(row.get("gap_s")) and row["gap_s"] >= pause_s:
-        return "pause", reloaded
-    prev = row.get("prev_prompt_tokens")
-    if cause == "rewrite" and config._finite_number(prev) and prev - row["prompt_tokens"] > _COMPACT_SHRINK * prev:
-        return "compaction", reloaded
+    if cause == "rewrite":
+        if row.get("part") in _PART_NAMES:
+            return _PART_NAMES[row["part"]], reloaded
+        prev = row.get("prev_prompt_tokens")
+        if config._finite_number(prev) and prev - row["prompt_tokens"] > _COMPACT_SHRINK * prev:
+            return _PART_NAMES["compaction"], reloaded
     return _CAUSE_NAMES[cause], reloaded
 
 
-def _cause_losses(evaluated: list[dict[str, Any]], model_filter: str, now: float,
-                  pause_s: float) -> dict[str, dict[str, Any]]:
+def _cause_losses(evaluated: list[dict[str, Any]], model_filter: str, now: float) -> dict[str, dict[str, Any]]:
     """Per cause, the last 30 days: lost calls, tokens rebilled, the largest loss and its model."""
     out: dict[str, dict[str, Any]] = {}
     for row in evaluated:
         model, ts = str(row.get("model") or "unknown"), row.get("ts")
         if not config._finite_number(ts) or ts < now - _CAUSE_WINDOW_S or model_filter not in model.lower():
             continue
-        lost = _lost_tokens(row, pause_s)
+        lost = _lost_tokens(row)
         if lost is None:
             continue
         cell = out.setdefault(lost[0], {"count": 0, "tokens": 0, "largest": 0, "model": ""})
@@ -226,10 +153,30 @@ def _cause_losses(evaluated: list[dict[str, Any]], model_filter: str, now: float
     return out
 
 
+def _maybe_lost(row: dict[str, Any]) -> bool:
+    """A cheap look at a new row: could it be a loss? Only then is the journal read to judge it."""
+    cause = row["cause"]
+    if cause is None:
+        prev, read = row["prev_prompt_tokens"], row["cache_read_tokens"]
+        return prev is not None and read is not None and prev > 0 and _cache_lost(prev - read, prev)
+    reloaded = _reloaded_on_change(row)
+    return cause in _CAUSE_NAMES and reloaded is not None and _cache_lost(reloaded, row["prompt_tokens"])
+
+
+def _journaled(row: dict[str, Any], last_read: Any) -> bool:
+    """True for a row something reads: a pause of a minute or more, a changed model or context, or a loss
+    of the cache the chat's last call (`last_read` tokens) had read. A quick call that kept the cache, or
+    from a provider with no cache, would only use up the journal. A row with an unknown pause cannot be read back."""
+    if not config._finite_number(row["gap_s"]) or storage._old_unused_row(row):
+        return False
+    return (row["gap_s"] >= config._MIN_PAUSE_S or row["cause"] in ("rewrite", "model_switch")
+            or (config._finite_number(last_read) and last_read > 0 and _maybe_lost(row)))
+
+
 def _record_response(payload: dict[str, Any], response: Any, dispatch_ts: float, response_ts: float,
-                     acted: bool) -> dict[str, Any] | None:
-    """Keep the call's row and session update. The verdict (it needs the whole journal) only when
-    `acted` (the guard warned) or the call changed the model: a result line is due."""
+                     show: bool) -> dict[str, Any] | None:
+    """Keep the call's row and session update. Returns the call's verdict when `show` (a result line
+    or the no-usage notice may be due); the journal is read for it only when the call may have lost the cache."""
     raw_usage = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
     prompt = cached = written = None
     if raw_usage is not None:
@@ -247,44 +194,40 @@ def _record_response(payload: dict[str, Any], response: Any, dispatch_ts: float,
         "prompt_tokens": prompt, "cache_read_tokens": cached, "cache_write_tokens": written,
     }
     auxiliary = guard._is_auxiliary(payload)
-    prefix = None if auxiliary else guard._take_prefix(sid, str(payload.get("api_request_id") or ""))
+    if auxiliary:
+        return None  # background calls neither count nor move the chat's state
+    prefix = guard._take_prefix(sid, str(payload.get("api_request_id") or ""))
     if prefix is not None:
-        attempt["prefix_changed"] = prefix[2]
-    row = None
+        attempt["changes"] = prefix[1]
     with storage._storage_lock():
-        rows = storage._read_observations() if acted else []
         rec = storage._read_session(sid)
-        if not auxiliary:
-            row = detect_observation({"session": rec}, attempt)
-        if row and config._finite_number(row["gap_s"]) and row["gap_s"] >= config._MIN_PAUSE_S:
-            storage._write_observation(row)  # only what the table and the block text can use
-            storage._maybe_trim_observations(config._cfg()["journal_rows"])
-        if not auxiliary:
-            updated = dict(rec, last_api_ts=response_ts, model=attempt["model"], api_mode=attempt["api_mode"])
-            if prompt is not None:
-                updated["prompt_tokens"] = prompt
-            if prefix is not None:
-                updated["prefix_n"], updated["prefix_hash"] = prefix[0], prefix[1]
-            storage._write_json_atomic(storage._session_file(sid), updated)
-        elif (attempt["model"] == rec.get("model") and attempt["api_mode"] == rec.get("api_mode")
-              and config._finite_number(rec.get("prompt_tokens")) and rec["prompt_tokens"] > 0
-              and cached is not None and cached >= 0.70 * rec["prompt_tokens"]):
-            # A background call that read most of the chat kept the cache warm: restart
-            # the guard's idle clock only. Stats keep measuring pauses between main calls.
-            storage._write_json_atomic(storage._session_file(sid), dict(rec, cache_touch_ts=response_ts))
+        row = detect_observation({"session": rec}, attempt)
+        rows = storage._read_observations() if show and _maybe_lost(row) else []
+        if _journaled(row, rec.get("cache_read_tokens")):
+            storage._write_observation(row)
+            storage._maybe_trim_observations(config._JOURNAL_ROWS)
+        updated = dict(rec, last_api_ts=response_ts, model=attempt["model"], api_mode=attempt["api_mode"],
+                       route=guard._route(payload), cache_read_tokens=cached)
+        updated.pop("route_told", None)
+        if prompt is not None:
+            updated["prompt_tokens"] = prompt
+        if prefix is not None:
+            updated["prefix"] = prefix[0]
+            for key in ("prefix_n", "prefix_hash", *(("compacted",) if prefix[2] else ())):
+                updated.pop(key, None)
+        storage._write_json_atomic(storage._session_file(sid), updated)
     # A display failure must not lose the row or replay the provider call.
-    return evaluate_observations(rows + [row])[-1] if row and (acted or row["cause"] == "model_switch") else None
+    return evaluate_observations(rows + [row])[-1] if show else None
 
 
 # Edges sit 1 minute past 5 min, 20-min steps and 1 h: the measured pause runs a
 # bit longer than the time the provider counts.
 _GAP_EDGES = [360.0, 1260.0, 2460.0, 3660.0, 5460.0, 7260.0]
 _GAP_LABELS = ["1-6m", "6-21m", "21-41m", "41-61m", "61-91m", "91-121m", ">2h01"]
-_MIN_CHANCE_CALLS = 10  # measurements in a pause bucket before the block text shows lost/calls
 _MIN_TABLE_CALLS = 5  # measurements before the summary shows the cold-cache table
-_MIN_SUGGEST_CALLS = 20  # measurements of a model before the table suggests a pause for it
-_SUGGEST_LOSS = 0.10  # suggested pause: the longest one where at most this share of calls lost the cache
-_SUGGEST_SUPPORT = 5  # measurements at or past a pause before it can be suggested
+_MIN_SUGGEST_CALLS = 20  # measurements of a model before the table gives a TTL 10% for it
+_SUGGEST_LOSS = 0.10  # TTL 10%: the longest pause where at most this share of calls lost the cache
+_SUGGEST_SUPPORT = 5  # measurements at or past a pause before it can be the TTL 10%
 
 
 def _measured_gap(row: dict[str, Any]) -> float | None:
@@ -352,9 +295,9 @@ def _short_tokens(count: int) -> str:
 
 
 def _suggested_pause(points: list[tuple[float, bool]]) -> str:
-    """The longest pause whose fitted loss share is _SUGGEST_LOSS or less; none when even the
-    shortest is above (a + after the pause: no block above); never past the pause that
-    _SUGGEST_SUPPORT measurements reach; — below _MIN_SUGGEST_CALLS measurements."""
+    """The longest pause whose fitted loss share is _SUGGEST_LOSS or less (an estimate of the cache
+    lifetime); none when even the shortest is above (a + after the pause: no loss seen above it);
+    never past the pause that _SUGGEST_SUPPORT measurements reach; — below _MIN_SUGGEST_CALLS measurements."""
     if len(points) < _MIN_SUGGEST_CALLS:
         return "—"
     cap = sorted(gap for gap, _ in points)[-_SUGGEST_SUPPORT]  # one long lucky pause is not enough
@@ -363,11 +306,11 @@ def _suggested_pause(points: list[tuple[float, bool]]) -> str:
         if share > _SUGGEST_LOSS:
             return "none" if best is None else _short_pause(best)
         best = min(last, cap)
-    return _short_pause(best) + "+"  # no block above the limit: nothing lost beyond it
+    return _short_pause(best) + "+"  # nothing lost beyond it
 
 
 def _suggested_pauses(evaluated: list[dict[str, Any]], model_filter: str = "") -> dict[str, str]:
-    """The `suggested` column per model. A model that fails to compute gets —."""
+    """The `TTL 10%` column per model. A model that fails to compute gets —."""
     points: dict[str, list[tuple[float, bool]]] = {}
     for row in evaluated:
         try:
