@@ -12,7 +12,8 @@ from . import config, health, measure, storage
 _SET_USAGE = (
     "usage: /cacheguard set <name> <value>\n"
     "      mode                log | on    log: record only. on: also result lines and blocks (default on)\n"
-    "      block_model_change  on | off    with mode on: block a model or provider change (default on)"
+    "      block_model_change  on | off    with mode on: block a model or provider change (default on)\n"
+    "      toast_notifications on | off    show result lines and notices in chat (default on)"
 )
 
 _HELP_TEXT = (
@@ -29,7 +30,8 @@ _HELP_TEXT = (
     "\n"
     "Examples (copy and paste)\n"
     "  /cacheguard set mode log             record only: no result line, no block\n"
-    "  /cacheguard set block_model_change off   keep the result lines, never stop a message"
+    "  /cacheguard set block_model_change off   keep the result lines, never stop a message\n"
+    "  /cacheguard set toast_notifications off  keep the stats, show no notices"
 )
 
 
@@ -43,6 +45,10 @@ def _parse_setting(name: str, raw: str) -> tuple[tuple[str, Any, str] | None, st
     if name == "block_model_change":
         if raw not in ("on", "off"):
             return None, "cacheguard: block_model_change must be on or off."
+        return (name, raw == "on", raw), ""
+    if name == "toast_notifications":
+        if raw not in ("on", "off"):
+            return None, "cacheguard: toast_notifications must be on or off."
         return (name, raw == "on", raw), ""
     return None, ""
 
@@ -145,7 +151,8 @@ def _summary(parts: list[str], show_all: bool, platform: str) -> str:
     pauses = f"{in_table:,} measured pause{'' if in_table == 1 else 's'}"
     lines = [
         f"cacheguard  ·  mode {cfg['mode']}"
-        + (f"  ·  block_model_change {'on' if cfg['block_model_change'] else 'off'}" if cfg["mode"] == "on" else "")
+        + (f"  ·  block_model_change {'on' if cfg['block_model_change'] else 'off'}"
+           f"  ·  toast_notifications {'on' if cfg['toast_notifications'] else 'off'}" if cfg["mode"] == "on" else "")
         + f"  ·  {pauses}",
         "help: /cacheguard help",
         "",

@@ -40,8 +40,9 @@ Sources: [Anthropic prompt caching](https://platform.claude.com/docs/en/build-wi
 |---|---|---|---|
 | `mode` | `log`, `on` | `on` | `log`: record every call, show nothing, never block. `on`: also show the result line, and block a model or provider change (see `block_model_change`) |
 | `block_model_change` | `on`, `off` (in `config.yaml`: `true`, `false`) | `on` | With mode `on`: stop a message after a model or provider change |
+| `toast_notifications` | `on`, `off` (in `config.yaml`: `true`, `false`) | `on` | Show the result line and one-off notices as chat notifications, including the desktop notification. Off keeps measurement, `/cacheguard` and blocking |
 
-- Set them with `/cacheguard set <name> <value>`, or in `<hermes home>/config.yaml` under `plugins.entries.cacheguard.settings` (see [config-example.yaml](config-example.yaml)). In YAML, write `mode: "on"` with quotes (a bare `on` is read as `true`; cacheguard accepts that too) and `block_model_change: true` or `false`.
+- Set them with `/cacheguard set <name> <value>`, or in `<hermes home>/config.yaml` under `plugins.entries.cacheguard.settings` (see [config-example.yaml](config-example.yaml)). In YAML, write `mode: "on"` with quotes (a bare `on` is read as `true`; cacheguard accepts that too) and `block_model_change: true` or `false`. Write booleans as `true` or `false`.
 - `off` or `false` as a mode is read as `log`. Any other wrong value: the default is used, and `/cacheguard` shows a `health: degraded` line.
 - Fixed, not settings: the stats keep the last 10,000 recorded calls, and the last 200 chats keep a tracking file (older ones are deleted when Hermes starts).
 
@@ -49,7 +50,7 @@ Sources: [Anthropic prompt caching](https://platform.claude.com/docs/en/build-wi
 
 | Command | What it does |
 |---|---|
-| `/cacheguard` | Header (`mode`, `block_model_change`, measured pauses), health lines if any, the causes table, the pause table |
+| `/cacheguard` | Header (`mode`, `block_model_change`, `toast_notifications`, measured pauses), health lines if any, the causes table, the pause table |
 | `/cacheguard all` | Every model with at least one counted pause, not only the top 10 |
 | `/cacheguard <model>` | Only models whose name contains the text |
 | `/cacheguard set <name> <value>` | Change a setting; with no value it shows the usage |

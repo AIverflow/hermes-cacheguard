@@ -58,8 +58,25 @@ def test_unreadable_config_uses_defaults_and_says_so(env, broken):
 
 def test_defaults_keys_are_frozen(env):
     # A new setting needs the maintainer's explicit OK (AGENTS.md): change this list only when asked.
-    assert sorted(env.plugin.DEFAULTS) == ["block_model_change", "mode"]
-    assert env.plugin.DEFAULTS == {"mode": "on", "block_model_change": True}
+    assert sorted(env.plugin.DEFAULTS) == ["block_model_change", "mode", "toast_notifications"]
+    assert env.plugin.DEFAULTS == {"mode": "on", "block_model_change": True, "toast_notifications": True}
+
+
+@pytest.mark.parametrize("bad", ["yes", 1, "off"])
+def test_bad_toast_notifications_acts_as_on_and_is_reported(env, bad):
+    env.settings = {"mode": "log", "toast_notifications": bad}
+    cfg = env.plugin._cfg()
+    assert cfg["toast_notifications"] is True and cfg["mode"] == "log"
+    assert "cacheguard: bad toast_notifications; using true." in env.plugin._H["config_errors"]
+
+
+def test_plugin_yaml_declares_the_toast_setting_for_the_settings_page(env):
+    import re
+
+    from conftest import ROOT
+    schema = (ROOT / "plugin.yaml").read_text()
+    assert re.search(r'^  toast_notifications:\n(?:    .*\n)*?    label: "Cache Toast Notifications"', schema, re.M)
+    assert re.search(r'^  toast_notifications:\n(?:    .*\n)*?    type: bool\n(?:    .*\n)*?    default: true', schema, re.M)
 
 
 def test_journal_and_chat_file_caps_are_constants(env):
@@ -84,11 +101,12 @@ def test_mode_values_are_not_reshaped(env):
 def test_unquoted_yaml_on_and_off_are_read(env):
     import yaml
     raw = yaml.safe_load("plugins:\n  entries:\n    cacheguard:\n      settings:\n"
-                         "        mode: on\n        block_model_change: off\n")
+                         "        mode: on\n        block_model_change: off\n        toast_notifications: off\n")
     env.settings.update(raw['plugins']['entries']['cacheguard']['settings'])
     assert env.settings['mode'] is True and env.settings['block_model_change'] is False
+    assert env.settings['toast_notifications'] is False
     cfg = env.plugin._cfg()
-    assert cfg == {"mode": "on", "block_model_change": False}
+    assert cfg == {"mode": "on", "block_model_change": False, "toast_notifications": False}
     assert not env.plugin._H['config_errors']
 
 
@@ -117,7 +135,7 @@ def test_old_settings_are_mapped_in_memory_never_written_and_noticed_once(env):
     env.settings = {"cli": "warn"}
     env.plugin._CTX.set_config = lambda key, value: pytest.fail("config.yaml is never written")
     for _ in range(3):
-        assert env.plugin._cfg() == {"mode": "on", "block_model_change": False}
+        assert env.plugin._cfg() == {"mode": "on", "block_model_change": False, "toast_notifications": True}
     assert env.notices == [env.plugin._OLD_SETTINGS_NOTICE]  # one notice, however many reads
     assert env.settings == {"cli": "warn"}
 
@@ -140,7 +158,7 @@ def test_old_settings_notice_is_posted_once_per_profile(env):
 
 def test_new_settings_win_over_old_ones_and_give_no_notice(env):
     env.settings = {"cli": "off", "mode": "on"}
-    assert env.plugin._cfg() == {"mode": "on", "block_model_change": True}
+    assert env.plugin._cfg() == {"mode": "on", "block_model_change": True, "toast_notifications": True}
     assert env.notices == []
 
 

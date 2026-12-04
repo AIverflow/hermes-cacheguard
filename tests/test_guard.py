@@ -563,6 +563,21 @@ def test_note_waits_for_its_own_turn(env, monkeypatch):
     assert _reply(env) is None and env.posted == [RESULT_LINE]
 
 
+def test_toast_notifications_off_posts_nothing_but_keeps_measurement(env, monkeypatch):
+    env.settings["toast_notifications"] = False
+    assert _lose_cache(env, monkeypatch) == [1]
+    assert env.plugin._PENDING["s1"] == RESULT_LINE  # the line is still measured and queued
+    assert _reply(env) is None
+    assert env.posted == [] and "s1" not in env.plugin._PENDING
+
+
+def test_toast_notifications_off_hides_one_off_notices(env):
+    env.settings["toast_notifications"] = False
+    env.plugin._notice("something broke")
+    assert _reply(env, session_id="s1") is None
+    assert env.posted == []
+
+
 @pytest.mark.parametrize("failure", [False, RuntimeError("boom")])
 def test_post_message_failing_never_raises_and_shows_nothing(env, monkeypatch, failure):
     env.post_ok = failure

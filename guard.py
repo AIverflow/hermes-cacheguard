@@ -268,8 +268,13 @@ def _queue_outcome(kwargs: dict[str, Any], row: dict[str, Any]) -> None:
 
 
 def _post(text: str) -> bool:
-    """Post one chat notice, outside the model context. Never raises; False if it was not posted."""
+    """Post one chat notice, outside the model context. Never raises; False if it was not posted.
+
+    With toast notifications off, the notice is dropped: no post and no retry later.
+    """
     try:
+        if not config._cfg()["toast_notifications"]:
+            return False
         handle = config._CTX.post_message(text)
         if getattr(handle, "ok", False):
             return True

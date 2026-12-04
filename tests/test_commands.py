@@ -38,7 +38,7 @@ def test_cmd_empty_table(env):
     assert "predicted" not in out and "probability" not in out
     assert "Loss = at least 30%" not in out and "Each bucket is separate" not in out
     assert "2/5 = losses/calls" not in out
-    assert out.splitlines()[0] == ("cacheguard  ·  mode on  ·  block_model_change on  ·  0 measured pauses")
+    assert out.splitlines()[0] == ("cacheguard  ·  mode on  ·  block_model_change on  ·  toast_notifications on  ·  0 measured pauses")
     assert out.splitlines()[1] == "help: /cacheguard help"
     assert "setup" not in out and "suggested" not in out and "health:" not in out
 
@@ -159,6 +159,8 @@ def _with_ctx(env, **kw):
     ("MODE LOG", ("mode", "log")),
     ("block_model_change off", ("block_model_change", False)),
     ("block_model_change on", ("block_model_change", True)),
+    ("toast_notifications off", ("toast_notifications", False)),
+    ("toast_notifications on", ("toast_notifications", True)),
 ])
 def test_set_writes_and_takes_effect(env, args, expected):
     ctx = _with_ctx(env)
@@ -168,7 +170,8 @@ def test_set_writes_and_takes_effect(env, args, expected):
 
 
 @pytest.mark.parametrize("args", ["", "mode", "mode maybe", "mode off", "mode warn", "mode on extra", "block_model_change",
-                                  "block_model_change true", "block_model_change block", "bogus 1", "tokens 30",
+                                  "block_model_change true", "block_model_change block", "toast_notifications",
+                                  "toast_notifications true", "toast_notifications block", "bogus 1", "tokens 30",
                                   "cli block", "gateway warn", "pause_m 10", "size_k 30", "journal_rows 5000", "chat_files 50",
                                   "display_on_success on", "block_images on", "tiny_block on", "model mode on", "model reset"])
 def test_set_rejects_bad_input_without_writing(env, args):
@@ -245,7 +248,7 @@ def test_help_covers_every_subcommand_handled_by_show(env):
 
 
 def test_help_lists_every_set_name(env):
-    samples = {"mode": "log", "block_model_change": "off"}
+    samples = {"mode": "log", "block_model_change": "off", "toast_notifications": "off"}
     for name, raw in samples.items():
         assert env.plugin._parse_setting(name, raw)[0] is not None
         assert f"  {name} " in env.plugin._HELP_TEXT
@@ -275,6 +278,8 @@ def test_bad_input_on_every_subcommand_gets_usage(env):
     assert env.plugin._cmd_show("set mode maybe").startswith("cacheguard: mode must be one of log, on.")
     assert env.plugin._cmd_show("set block_model_change maybe").startswith(
         "cacheguard: block_model_change must be on or off.")
+    assert env.plugin._cmd_show("set toast_notifications maybe").startswith(
+        "cacheguard: toast_notifications must be on or off.")
 
 
 def _seed_rows(env, models, per=1):
@@ -323,6 +328,8 @@ def test_show_observed_counts_for_its_own_range(env):
 def test_parse_setting_values(env):
     assert env.plugin._parse_setting("mode", "log")[0] == ("mode", "log", "log")
     assert env.plugin._parse_setting("block_model_change", "off")[0] == ("block_model_change", False, "off")
+    assert env.plugin._parse_setting("toast_notifications", "off")[0] == ("toast_notifications", False, "off")
+    assert env.plugin._parse_setting("toast_notifications", "maybe")[0] is None
     assert env.plugin._parse_setting("mode", "warn")[0] is None
     for gone in ("cli", "desktop", "gateway", "pause_m", "size_k", "tiny_block", "show_model"):
         assert env.plugin._parse_setting(gone, "on")[0] is None
@@ -333,7 +340,8 @@ def test_superscript_digits_in_command_args_do_not_crash(env):
 
 
 def test_help_examples_are_commands_that_exist(env):
-    for example in ("/cacheguard set mode log", "/cacheguard set block_model_change off"):
+    for example in ("/cacheguard set mode log", "/cacheguard set block_model_change off",
+                    "/cacheguard set toast_notifications off"):
         assert example in env.plugin._HELP_TEXT
 
 
