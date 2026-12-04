@@ -5,7 +5,7 @@
 #     cacheguard:
 #       settings:
 #
-# Both keys are optional. The values below are the defaults.
+# All three keys are optional. The values below are the defaults.
 
 plugins:
   entries:
@@ -13,3 +13,4 @@ plugins:
       settings:
         mode: "on"                 # log: record only, show nothing, never block. on: also show the result line, and block a model or provider change (see block_model_change). Quote it: a bare on is read as true
         block_model_change: true   # with mode on: stop a message after a model or provider change (/cacheguard set takes on or off)
+        toast_notifications: true  # show result lines and one-off notices as chat notifications; the desktop ones appear in the lower right corner

@@ -107,12 +107,13 @@ When a large chat's cache is gone, it is often cheaper to type `/new` and ask th
 
 ## Settings
 
-Two settings. Change them with `/cacheguard set <name> <value>`.
+Three settings. Change them with `/cacheguard set <name> <value>`, or in the plugin's settings page in Hermes Desktop.
 
 | Name | Values | Default | Meaning |
 |---|---|---|---|
 | `mode` | `log`, `on` | `on` | `log`: record only, show nothing, never block. `on`: also show the result line, and block a model or provider change (see `block_model_change`) |
 | `block_model_change` | `on`, `off` (in `config.yaml`: `true`, `false`) | `on` | With mode `on`: stop a message after a model or provider change |
+| `toast_notifications` | `on`, `off` (in `config.yaml`: `true`, `false`) | `on` | Show the result lines and one-off notices as chat notifications. In the desktop app these are the lower-right notifications; turning this off keeps the stats, the `/cacheguard` table and the blocking rules |
 
 Example, keep the result lines but never stop a message:
 

@@ -13,6 +13,7 @@ from . import health
 DEFAULTS: dict[str, Any] = {
     "mode": "on",  # log: record only. on: also show the result line and block a model or provider change
     "block_model_change": True,  # with mode on: stop a message after a model or provider change
+    "toast_notifications": True,  # show the result line and one-off notices as chat notifications
 }
 _MODES = ("log", "on")
 _JOURNAL_ROWS = 10000  # most calls kept in the journal (a count, not days)
@@ -142,6 +143,9 @@ def _cfg() -> dict[str, Any]:
     if not isinstance(cfg["block_model_change"], bool):
         cfg["block_model_change"] = DEFAULTS["block_model_change"]
         errors.add("cacheguard: bad block_model_change; using true.")
+    if not isinstance(cfg["toast_notifications"], bool):
+        cfg["toast_notifications"] = DEFAULTS["toast_notifications"]
+        errors.add("cacheguard: bad toast_notifications; using true.")
     _set_config_errors(errors)
     return cfg
 
