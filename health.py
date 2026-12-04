@@ -145,7 +145,8 @@ def _health() -> dict[str, tuple[bool, str]]:
     check("usage_api", lambda: has(("agent.usage_pricing", "normalize_usage")))
     check("config_api", lambda: has(("hermes_constants", "get_hermes_home")))
     check("cron_execution", lambda: callable(getattr(config._CTX, "current_cron_execution", None)))
-    check("single_query", lambda: has(("tools.approval_context", "_is_single_query_approval_context")))
+    check("single_query", lambda: any(_has_symbol(module, "_is_single_query_approval_context")
+                                      for module in config._SINGLE_QUERY_MODULES))
     check("post_message", lambda: callable(getattr(config._CTX, "post_message", None)))
     check("set_config", lambda: callable(getattr(config._CTX, "set_config", None)))
     return out

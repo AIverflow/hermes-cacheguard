@@ -11,12 +11,14 @@ from . import config, measure
 
 def _single_query() -> bool:
     """Hermes' own marker for a run with no screen (`chat -q`): nobody can answer a prompt."""
-    try:
-        from tools.approval_context import _is_single_query_approval_context
+    import importlib
 
-        return bool(_is_single_query_approval_context())
-    except Exception:
-        return os.environ.get("HERMES_SINGLE_QUERY_SESSION", "").strip().lower() in ("1", "true", "yes", "on")
+    for module in config._SINGLE_QUERY_MODULES:
+        try:
+            return bool(importlib.import_module(module)._is_single_query_approval_context())
+        except Exception:
+            continue
+    return os.environ.get("HERMES_SINGLE_QUERY_SESSION", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _clock() -> str:

@@ -9,10 +9,22 @@ import pytest
     ("0", False), ("", False), ("no", False),
 ])
 def test_single_query_env_fallback(env, monkeypatch, value, expected):
-    # No tools.approval_context in the fakes: the import fails and the env marker decides.
+    # No approval.context nor tools.approval_context in the fakes: the import fails and the env marker decides.
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", value)
     assert env.plugin._single_query() is expected
 
+
+
+@pytest.mark.parametrize("module", ["approval.context", "tools.approval_context"])
+def test_single_query_reads_hermes_marker_at_its_new_or_old_place(env, monkeypatch, module):
+    import sys
+    import types
+
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "")
+    for name in (module.split(".")[0], module):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setattr(sys.modules[module], "_is_single_query_approval_context", lambda: True, raising=False)
+    assert env.plugin._single_query() is True
 
 # --- block text ---------------------------------------------------------------- #
 

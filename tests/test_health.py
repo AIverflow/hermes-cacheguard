@@ -115,8 +115,15 @@ def test_health_flags_a_middleware_or_hook_name_hermes_no_longer_lists(env, monk
 
 
 _NEW_CHECKS = [
-    ("single_query", "tools.approval_context", "_is_single_query_approval_context"),
+    ("single_query", "approval.context", "_is_single_query_approval_context"),
 ]
+
+
+@pytest.mark.parametrize("found_in", [{"approval.context"}, {"tools.approval_context"}, set()])
+def test_single_query_check_reads_the_new_and_the_old_module(env, monkeypatch, found_in):
+    # Hermes 0.23.6 moved the function from tools.approval_context (left as a shim) to approval.context.
+    monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: mod in found_in or sym != "_is_single_query_approval_context")
+    assert env.plugin._health()["single_query"][0] is bool(found_in)
 
 
 @pytest.mark.parametrize("name, module, symbol", _NEW_CHECKS)
@@ -126,7 +133,7 @@ def test_each_new_health_check_is_listed_and_detects_a_rename(env, monkeypatch, 
     monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: seen.append((mod, sym)) or True)
     assert env.plugin._health()[name] == (True, "")
     assert (module, symbol) in seen
-    monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: (mod, sym) != (module, symbol))
+    monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: sym != symbol)  # gone from every module
     assert env.plugin._health()[name][0] is False
     env.plugin._run_health()
     assert name in env.plugin._health_text() and env.plugin._HEALTH_EFFECTS[name] in env.plugin._health_text()

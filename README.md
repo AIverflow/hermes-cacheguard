@@ -51,7 +51,7 @@ Hermes refuses a cacheguard version that is too new for it. Pick the one that ma
 
 | cacheguard | Hermes | Commit ID |
 |---|---|---|
-| 0.8.0 | 0.23.3 or newer | (current, no ID needed) |
+| 0.8.1 | 0.23.3 or newer | (current, no ID needed) |
 | 0.7.0 | 0.22.6 to 0.23.2 | `8a45a76ece0f38ba2a339c331c481c7a3075aa16` |
 | 0.4.0 | 0.22.5 | `5c77c14c50e275e196706176f2b704f20c5dec52` |
 | 0.3.0 | 0.22.2 to 0.22.4 | `c5a6380fc2754468f3b362608ddd0423045f1e35` |

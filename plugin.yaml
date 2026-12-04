@@ -1,6 +1,6 @@
 name: cacheguard
-version: "0.8.0"
-tested_hermes: "0.23.5"
+version: "0.8.1"
+tested_hermes: "0.23.6"
 description: "Shows when and why the prompt cache was lost (a short line after the reply, a table by cause and pause), and stops a message after a model or provider change."
 author: "AIverflow"
 requires_hermes: ">=0.23.3"
