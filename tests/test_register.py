@@ -16,7 +16,7 @@ def test_register(env):
             reg["cmd"].append(name)
 
     env.plugin.register(Ctx())
-    assert reg == {"mw": ["llm_execution", "llm_request"], "hook": ["transform_llm_output", "pre_llm_call", "post_compaction"], "cmd": ["cacheguard"]}
+    assert reg == {"mw": ["llm_execution", "llm_request"], "hook": ["transform_llm_output", "post_compaction"], "cmd": ["cacheguard"]}
 
 
 def test_register_without_llm_execution_middleware_still_loads(env):
@@ -34,7 +34,7 @@ def test_register_without_llm_execution_middleware_still_loads(env):
             reg["cmd"].append(name)
 
     env.plugin.register(Ctx())
-    assert reg == {"hook": ["transform_llm_output", "pre_llm_call", "post_compaction"], "cmd": ["cacheguard"]}
+    assert reg == {"hook": ["transform_llm_output", "post_compaction"], "cmd": ["cacheguard"]}
     lines = [t for t in env.notices if t == "cacheguard: off, it could not start."]
     assert len(lines) == 1
     assert "llm_execution" not in lines[0] and "AttributeError" not in lines[0]
@@ -42,9 +42,8 @@ def test_register_without_llm_execution_middleware_still_loads(env):
 
 
 @pytest.mark.parametrize("hook, effect", [
-    ("llm_request", "cacheguard: cannot block any change here."),
-    ("transform_llm_output", "cacheguard: no result lines in this Hermes."),
-    ("pre_llm_call", "cacheguard: cannot block a model change here."),
+    ("llm_request", "cacheguard: old cacheguard replies in a chat may reach the model"),
+    ("transform_llm_output", "cacheguard: this Hermes cannot show result lines"),
 ])
 def test_health_names_a_hook_that_failed_to_register(env, hook, effect):
     class Ctx:
@@ -81,7 +80,7 @@ def test_a_refused_compaction_hook_changes_nothing_else(env):
             reg["cmd"].append(name)
 
     env.plugin.register(Ctx())  # never raises
-    assert "pre_llm_call" in reg["hook"] and reg["cmd"] == ["cacheguard"]
+    assert "transform_llm_output" in reg["hook"] and reg["cmd"] == ["cacheguard"]
     assert "post_compaction" not in env.plugin._health_text()
 
 

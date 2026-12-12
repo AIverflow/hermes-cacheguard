@@ -30,7 +30,17 @@ def test_health_notices_show_no_internal_names(env):
     internal = ("state.db", "llm_execution", "degraded",
                 "Error", "_")
     for name, effect in env.plugin._HEALTH_EFFECTS.items():
-        assert effect.endswith(".") and not any(word in effect for word in internal), name
+        assert effect == effect.strip() and not any(word in effect for word in internal), name
+
+
+def test_a_posted_notice_leaves_the_queue_and_stays_in_health(env, monkeypatch):
+    monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: sym != "normalize_usage")
+    env.plugin._run_health()
+    assert env.plugin._HEALTH_EFFECTS["usage_api"] in env.notices
+    env.plugin._post_notices()
+    assert env.posted == ["CGUARD cannot read cache numbers: no result lines"]
+    assert env.plugin._HEALTH_EFFECTS["usage_api"] not in env.notices
+    assert env.plugin._HEALTH_EFFECTS["usage_api"] in env.plugin._health_text()
 
 
 # ------------------------------------------- health: private symbols ---
@@ -40,7 +50,8 @@ def test_health_skips_cli_object_symbols(env):
     assert not any("modal" in name or "lock" in name for name in env.plugin._health())
 
 
-@pytest.mark.parametrize("name, symbol", [("usage_api", "normalize_usage")])
+@pytest.mark.parametrize("name, symbol", [("usage_api", "normalize_usage"), ("pricing_api", "get_pricing_entry"),
+                                         ("pricing_api", "resolve_billing_route")])
 def test_health_checks_the_other_hermes_symbols(env, monkeypatch, name, symbol):
     monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: True)
     assert env.plugin._health()[name][0] is True
@@ -102,7 +113,6 @@ def test_symbol_check_of_a_loaded_module_asks_the_module(env):
     ("middleware", "hermes_cli.middleware", "VALID_MIDDLEWARE"),
     ("llm_request", "hermes_cli.middleware", "VALID_MIDDLEWARE"),
     ("transform_llm_output", "hermes_cli.plugins", "VALID_HOOKS"),
-    ("pre_llm_call", "hermes_cli.plugins", "VALID_HOOKS"),
 ])
 def test_health_flags_a_middleware_or_hook_name_hermes_no_longer_lists(env, monkeypatch, name, module, table):
     import sys
@@ -114,35 +124,10 @@ def test_health_flags_a_middleware_or_hook_name_hermes_no_longer_lists(env, monk
     assert env.plugin._HEALTH_EFFECTS[name] in env.plugin._health_text()
 
 
-_NEW_CHECKS = [
-    ("single_query", "approval.context", "_is_single_query_approval_context"),
-]
-
-
-@pytest.mark.parametrize("found_in", [{"approval.context"}, {"tools.approval_context"}, set()])
-def test_single_query_check_reads_the_new_and_the_old_module(env, monkeypatch, found_in):
-    # Hermes 0.23.6 moved the function from tools.approval_context (left as a shim) to approval.context.
-    monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: mod in found_in or sym != "_is_single_query_approval_context")
-    assert env.plugin._health()["single_query"][0] is bool(found_in)
-
-
-@pytest.mark.parametrize("name, module, symbol", _NEW_CHECKS)
-def test_each_new_health_check_is_listed_and_detects_a_rename(env, monkeypatch, name, module, symbol):
-    assert name in env.plugin._HEALTH_EFFECTS
-    seen = []
-    monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: seen.append((mod, sym)) or True)
-    assert env.plugin._health()[name] == (True, "")
-    assert (module, symbol) in seen
-    monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: sym != symbol)  # gone from every module
-    assert env.plugin._health()[name][0] is False
-    env.plugin._run_health()
-    assert name in env.plugin._health_text() and env.plugin._HEALTH_EFFECTS[name] in env.plugin._health_text()
-
-
 def test_renamed_symbol_prints_a_degraded_line_and_the_message_is_still_sent(env, monkeypatch):
     monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: sym != "normalize_usage")
     env.plugin._run_health()
-    assert any(line.endswith("cacheguard: cannot read cache numbers.") for line in env.notices)
+    assert any(line.endswith("cacheguard: cannot read cache numbers: no result lines") for line in env.notices)
     assert not any("degraded" in line or "usage_api" in line for line in env.notices)
     _out, called, _sentinel = run_middleware(env, request={"messages": [{"role": "user", "content": "hi"}], "tools": []})
     assert called is True
@@ -158,24 +143,36 @@ def test_cron_run_check_reads_the_context_and_fails_open(env, monkeypatch):
     assert env.plugin._in_cron_run() is False
 
 
-@pytest.mark.parametrize("symbol", ["load_config", "get_compatible_custom_providers", "get_fallback_chain",
-                                    "normalize_provider", "expand_direct_api_alias", "normalize_model_for_provider",
-                                    "resolve_provider"])
-def test_health_checks_what_the_provider_block_reads(env, monkeypatch, symbol):
-    monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: True)
-    assert env.plugin._health()["provider_routes"][0] is True
-    monkeypatch.setattr(env.plugin, "_has_symbol", lambda mod, sym: sym != symbol)
-    assert env.plugin._health()["provider_routes"][0] is False
-    env.plugin._run_health()
-    assert env.plugin._HEALTH_EFFECTS["provider_routes"] in env.notices
+# ------------------------------------------- health: the usage fallback ---
 
 
-def test_health_checks_the_hermes_switch_note(env, tmp_path, monkeypatch):
-    note = tmp_path / "mixin.py"
-    note.write_text('NOTE = f"[Note: model was just switched from {a} to {b} "\n')
-    monkeypatch.setattr(env.plugin, "_module_file", lambda module: note)
-    assert env.plugin._health()["switch_note"] == (True, "")
-    note.write_text("NOTE = 'something else'\n")
-    assert env.plugin._health()["switch_note"][0] is False
+def _db(env, sessions=True):
+    """A stand-in state.db: with the chat token counts, or with its messages only."""
+    con = env.db()
+    if sessions:
+        con.execute("create table if not exists sessions (started_at real, input_tokens int, "
+                    "cache_read_tokens int, cache_write_tokens int)")
+    con.commit()
+    return con
+
+
+def test_health_accepts_a_state_db_with_the_counts(env):
+    _db(env).close()
+    assert env.plugin._health()["usage_db"] == (True, "")
+
+
+def test_health_accepts_no_state_db_at_all(env):
+    assert not env.plugin._state_db_path().exists()  # nothing to read for older days, nothing broken
+    assert env.plugin._health()["usage_db"] == (True, "")
+
+
+def test_health_flags_a_state_db_without_the_counts(env):
+    _db(env, sessions=False).close()
+    assert env.plugin._health()["usage_db"][0] is False
     env.plugin._run_health()
-    assert env.plugin._HEALTH_EFFECTS["switch_note"] in env.notices
+    assert env.plugin._HEALTH_EFFECTS["usage_db"] in env.notices
+
+
+def test_health_flags_a_state_db_it_cannot_open(env):
+    env.plugin._state_db_path().write_text("not a database", encoding="utf-8")
+    assert env.plugin._health()["usage_db"][0] is False  # no exception out of the check

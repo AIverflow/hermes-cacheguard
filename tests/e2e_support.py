@@ -60,15 +60,6 @@ def age_sessions(home, seconds=120):
         path.write_text(json.dumps(rec))
 
 
-def switch_model(home):
-    """Make every saved chat in this Hermes home look as if it last asked for another model, so the next
-    message is a real model switch (the gateway runner has no simple way to send `/model` here)."""
-    for path in (home / "cacheguard" / "sessions").glob("*.json"):
-        rec = json.loads(path.read_text())
-        rec.update(model="custom/previous-model", asked_model="previous-model")
-        path.write_text(json.dumps(rec))
-
-
 class FakeProvider:
     """OpenAI-compatible /v1/chat/completions answering "pong" with test-set usage."""
 

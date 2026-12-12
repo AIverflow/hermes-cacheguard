@@ -74,19 +74,19 @@ def test_a_loss_gets_a_result_line_after_the_reply(env, monkeypatch):
 
 def test_a_2k_token_chat_loss_gets_a_line(env, monkeypatch):
     _turn(env, monkeypatch, prompt=2000, cached=100)
-    assert _reply(env) is None and env.posted == ["CGUARD 13:05 2k rebilled, pause 1 h"]
+    assert _reply(env) is None and env.posted == ["CGUARD 13:05 2k rebilled, pause 1 h — s1"]
 
 
 def test_a_small_loss_in_a_big_chat_gets_a_line(env, monkeypatch):
     _turn(env, monkeypatch, prompt=60000, cached=40000)  # 20k reloaded: no size floor either way
     _reply(env)
-    assert env.posted == ["CGUARD 13:05 20k rebilled, pause 1 h"]
+    assert env.posted == ["CGUARD 13:05 20k rebilled, pause 1 h — s1"]
 
 
 def test_a_loss_after_a_short_pause_is_unexplained(env, monkeypatch):
     _turn(env, monkeypatch, gap=30, cached=1000)
     _reply(env)
-    assert env.posted == ["CGUARD 13:05 59k rebilled, unexplained"]
+    assert env.posted == ["CGUARD 13:05 59k rebilled, unexplained — s1"]
 
 
 def test_a_kept_cache_shows_no_line(env, monkeypatch):
@@ -102,7 +102,7 @@ def test_a_zero_read_with_no_history_shows_no_line(env, monkeypatch):
 def test_model_changed_with_a_lost_cache_gets_a_line(env, monkeypatch):
     _turn(env, monkeypatch, model="m2", cached=0)
     _reply(env)
-    assert env.posted == ["CGUARD 13:05 60k rebilled, model changed"]
+    assert env.posted == ["CGUARD 13:05 60k rebilled, model changed — s1"]
 
 
 def test_model_changed_with_a_kept_cache_shows_no_line(env, monkeypatch):
@@ -122,7 +122,7 @@ def test_model_change_after_a_call_gets_a_result_line(env, monkeypatch):
                                  model="m2", provider="p", api_call_count=1,
                                  api_mode="chat_completions", platform="cli")
     assert _reply(env) is None
-    assert env.posted == ["CGUARD 13:05 60k rebilled, model changed"]
+    assert env.posted == ["CGUARD 13:05 60k rebilled, model changed — s1"]
 
 
 @pytest.mark.parametrize("platform", ["cli", "tui", "local", "desktop", "webui", "acp", "telegram", "discord", "some-new-chat-app"])
@@ -131,32 +131,11 @@ def test_every_surface_gets_the_same_line(env, monkeypatch, platform):
     assert _reply(env) is None and env.posted == [RESULT_LINE]
 
 
-def test_mode_log_records_shows_nothing_and_never_blocks(env, monkeypatch):
+def test_mode_log_records_and_shows_nothing(env, monkeypatch):
     env.config["mode"] = "log"
     assert _lose_cache(env, monkeypatch) == [1]
     assert _no_line(env) and _reply(env) is None and env.posted == []
     assert len(env.plugin._load_observations()) == 1  # still recorded
-    _asked(env, "p/old", "old")
-    assert _hook(env, model="new") is None
-    _provider_route_change(env)
-
-
-def _provider_route_change(env):
-    put_session(env.plugin, "s1", {"last_api_ts": time.time() - 10, "model": "p/m1", "api_mode": "chat_completions",
-                                   "prompt_tokens": 60000, "route": ["old", "a.invalid", "m1"]})
-    env.plugin._on_pre_llm_call(session_id="s1", turn_id="t9", user_message="x", model="m1", platform="cli",
-                                conversation_history=[{"role": "user", "content": "x"}])
-    out, called, sentinel = run_middleware(env, turn_id="t9", provider="new")
-    assert called and out is sentinel  # the provider changed: not blocked
-
-
-def test_mode_on_with_block_model_change_off_shows_lines_but_never_blocks(env, monkeypatch):
-    env.config["block_model_change"] = False
-    _asked(env, "p/old", "old")
-    assert _hook(env, model="new") is None
-    _provider_route_change(env)
-    _lose_cache(env, monkeypatch)
-    assert _reply(env) is None and env.posted == [RESULT_LINE]
 
 
 def test_a_small_chat_loss_is_recorded_after_a_pause_whatever_its_size(env, monkeypatch):
@@ -169,16 +148,6 @@ def test_log_mode_posts_no_notice_at_all(env, monkeypatch):
     env.plugin._notice("something broke")
     assert _reply(env) is None and env.posted == []
     assert "something broke" in env.plugin._health_text() or env.notices == ["something broke"]
-
-
-def test_the_asked_model_is_saved_even_when_not_blocking(env):
-    env.config["block_model_change"] = False
-    _asked(env, "p/old", "old")
-    assert _hook(env, model="new") is None
-    assert env.plugin._get_session("s1")["asked_model"] == "new"
-    env.config.update(mode="log", block_model_change=True)
-    assert _hook(env, model="newer") is None
-    assert env.plugin._get_session("s1")["asked_model"] == "newer"
 
 
 @pytest.mark.parametrize("platform", ["cron", "kanban", "subagent", "curator", "api_server", "webhook", "msgraph_webhook"])
@@ -272,7 +241,7 @@ def test_last_time_in_the_future_means_no_line(env):
 
 
 def test_failing_primary_with_a_working_fallback_is_never_flagged(env, monkeypatch):
-    """Primary fails every call, the fallback answers: three turns, no block, no line."""
+    """Primary fails every call, the fallback answers: three turns, no line for the fallback."""
     from types import SimpleNamespace
     clock = [100.0]
     monkeypatch.setattr(env.plugin.time, "time", lambda: clock[0])
@@ -282,7 +251,6 @@ def test_failing_primary_with_a_working_fallback_is_never_flagged(env, monkeypat
 
     for _turn_no in range(3):
         clock[0] += 10
-        assert _hook(env, model="primary") is None  # Hermes passes the configured (primary) name
         with pytest.raises(RuntimeError):
             env.plugin._on_llm_execution(next_call=failing, request=big_request(), session_id="s1",
                                          model="primary", provider="p", api_call_count=1,
@@ -304,89 +272,22 @@ def test_model_change_is_not_blocked_by_the_middleware(env):
     assert called and out is sentinel and _no_line(env)
 
 
-def _asked(env, real, asked, ago=10, prompt_tokens=60000):
-    """A chat whose last call was answered by `real` (provider/model) when `asked` was requested."""
-    put_session(env.plugin, "s1", {"last_api_ts": time.time() - ago, "model": real, "asked_model": asked,
-                                   "prompt_tokens": prompt_tokens})
-
-
-def test_hook_real_model_switch_is_blocked_and_the_resend_passes(env):
-    _asked(env, "p/old", "old")
-    out = _hook(env, model="new")
-    assert out["message"] == (env.plugin._BLOCKED_PREFIX + "13:05 · "
-                              + "model changed p/old → new · ~60k tokens may be rebilled" + RETRY_LINE)
-    assert _hook(env, model="new") is None  # the resend
-    assert _hook(env, "another message", model="new") is None  # asked model now stored: not a switch any more
-
-
-def test_hook_fallback_answering_in_place_of_the_primary_is_not_a_switch(env):
-    _asked(env, "p/fb", "primary")
-    assert _hook(env, model="primary") is None  # same model asked as last turn
-
-
-def test_hook_switch_to_the_model_that_was_already_answering_is_not_a_switch(env):
-    _asked(env, "p/fb", "primary")
-    assert _hook(env, model="fb") is None
-
-
-def test_hook_no_stored_asked_model_means_no_model_block(env):
-    _blockable(env, model="p/old")
-    seed_session(env, ago=10, model="p/old")  # no asked_model: first message of this chat file
-    assert _hook(env, model="new") is None
-
-
-def test_hook_model_switch_in_a_small_chat_is_blocked_too(env):
-    _asked(env, "p/old", "old", prompt_tokens=2000)  # no size floor
-    assert "~2k tokens may be rebilled" in _hook(env, "hi", model="new")["message"]
-
-
-def test_hook_model_switch_in_a_chat_with_no_measured_prompt_is_not_blocked(env):
-    _asked(env, "p/old", "old", prompt_tokens=0)  # nothing known to be cached
-    assert _hook(env, "hi", model="new") is None
-
-
-def test_hook_model_with_slashes_after_the_provider(env):
-    _asked(env, "openrouter/deepseek/v4", "primary")
-    assert _hook(env, model="deepseek/v4") is None  # the fallback's own model name
-    _asked(env, "openrouter/deepseek/v4", "primary")
-    assert "model changed openrouter/deepseek/v4 → other/m" in _hook(env, model="other/m")["message"]
-
-
-@pytest.mark.parametrize("label, shown", [("OpenRouter", "openrouter"), ("Custom endpoint", "custom-endpoint"),
-                                           ("Z.AI", "z.ai")])
-def test_hook_names_the_new_provider_from_the_hermes_switch_note(env, label, shown):
-    _asked(env, "deepseek/deepseek-flash", "deepseek-flash")
-    text = ("[Note: model was just switched from deepseek-flash to deepseek/deepseek-v4.1-flash via "
-            f"{label}. Adjust your self-identification accordingly.]\n\ntest 1")
-    out = _hook(env, text + "x" * 240000, model="deepseek/deepseek-v4.1-flash")
-    assert f"model changed deepseek/deepseek-flash → {shown}/deepseek/deepseek-v4.1-flash · " in out["message"]
-
-
-@pytest.mark.parametrize("setting", [{"mode": "log"}, {"block_model_change": False}])
-def test_hook_model_switch_is_not_blocked_when_the_settings_say_so(env, setting):
-    env.config.update(setting)
-    _asked(env, "p/old", "old")
-    assert _hook(env, model="new") is None
-
-
-def test_hook_keeps_the_asked_model_when_it_blocks(env):
-    _asked(env, "p/old", "old")
-    assert _hook(env, "hi", model="new")["action"] == "block"
-    assert env.plugin._get_session("s1")["asked_model"] == "new"
-
-
 # ------------------------------------------------- models with no cache use --
 
 
-def test_a_model_that_reports_no_cache_gets_one_notice_per_chat(env):
+def test_a_model_that_reports_no_cache_gets_one_notice(env):
     seed_session(env, ago=3600)
     for _ in range(3):
         _send_observed(env, session_id="s1", model="m1", provider="p", usage=None)
         assert _reply(env) is None
-    assert env.posted == ["CGUARD 13:05 no cache numbers from this model"]
+    assert env.posted == ["CGUARD 13:05 no cache numbers from m1 — s1"]
     _send_observed(env, session_id="s2", model="m1", provider="p", usage=None)
-    _reply(env, session_id="s2")  # no row for s2 yet: a first call has no pause, but the notice is per chat
-    assert env.posted[-1].endswith("no cache numbers from this model") and len(env.posted) == 2
+    _reply(env, session_id="s2")  # the same model in another chat: already told
+    assert env.posted == ["CGUARD 13:05 no cache numbers from m1 — s1"]
+    _send_observed(env, session_id="s2", model="m2", provider="p", usage=None)
+    _reply(env, session_id="s2")  # a second such model is told too
+    assert env.posted == ["CGUARD 13:05 no cache numbers from m1 — s1",
+                          "CGUARD 13:05 no cache numbers from m2 — s2"]
 
 
 def test_mode_log_posts_no_notice_for_a_model_with_no_cache_use(env):
@@ -439,7 +340,8 @@ def test_no_line_when_nothing_was_lost(env):
 
 
 def _blocked(p):
-    return p._block_text(60000, "p/m1", None, 700.0, "s1")
+    """A BLOCKED reply an older version saved in the chat."""
+    return p._BLOCKED_PREFIX + "13:05 · model changed p/old → p/new · ~60k tokens may be rebilled" + RETRY_LINE
 
 
 def _req(p, msgs, key="messages"):
@@ -533,7 +435,7 @@ def test_request_tool_result_before_blocked_is_kept(env):
     assert len(out) == 1 and out[0]["role"] == "user"
 
 
-RESULT_LINE = "CGUARD 13:05 59k rebilled, pause 1 h"
+RESULT_LINE = "CGUARD 13:05 59k rebilled, pause 1 h — s1"
 
 
 # --- notices: posted outside the model context -------------------------------- #
@@ -582,15 +484,16 @@ def test_without_post_message_nothing_is_shown_and_health_says_so(env, monkeypat
     assert _reply(env) is None and "s1" not in env.plugin._PENDING
 
 
-def test_notice_is_posted_once_per_session(env):
+def test_notice_is_posted_once_in_the_process(env):
     env.plugin._notice("something broke")
     assert env.posted == []  # waits for a chat turn
     assert _reply(env, session_id="s1") is None
     assert env.posted == ["CGUARD something broke"]
-    _reply(env, session_id="s1")
+    assert _reply(env, session_id="s1") is None
     assert env.posted == ["CGUARD something broke"]
-    _reply(env, session_id="s2")
-    assert env.posted == ["CGUARD something broke"] * 2
+    _reply(env, session_id="s2")  # retired: another chat gets nothing
+    assert env.posted == ["CGUARD something broke"]
+    assert env.notices == []
 
 
 def test_posted_notice_drops_the_cacheguard_prefix(env):
@@ -612,20 +515,15 @@ def test_notice_comes_before_the_result_line(env, monkeypatch):
     assert env.posted == ["CGUARD something broke", RESULT_LINE]
 
 
-def test_notice_retries_after_a_failed_post(env):
+def test_a_failed_notice_post_is_retried_in_the_next_chat(env):
     env.plugin._notice("something broke")
     env.post_ok = False
-    _reply(env)
+    _reply(env, session_id="s1")
+    assert env.posted == [] and "something broke" in env.notices  # still waiting
     env.post_ok = True
-    _reply(env)
+    _reply(env, session_id="s2")
     assert env.posted == ["CGUARD something broke"]
-
-
-def test_notice_sessions_are_bounded(env):
-    env.plugin._notice("something broke")
-    for i in range(env.plugin._CAP + 10):
-        _reply(env, session_id=f"x{i}")
-    assert len(env.plugin._NOTICES_SEEN) == env.plugin._CAP
+    assert env.notices == []
 
 
 def test_unattended_posts_nothing(env, monkeypatch):
@@ -661,16 +559,16 @@ def _line(env, row, sid="s1"):
 
 @pytest.mark.parametrize("row,text", [
     (_short_row(), None),  # kept
-    (_short_row(cold=True, miss_delta=23000, gap_s=600.0), "CGUARD 13:05 23k rebilled, pause 10 min"),
-    (_short_row(cold=True, miss_delta=23000, gap_s=59.0), "CGUARD 13:05 23k rebilled, unexplained"),
-    (_short_row(cold=True, miss_delta=2000, gap_s=3600.0), "CGUARD 13:05 2k rebilled, pause 1 h"),
+    (_short_row(cold=True, miss_delta=23000, gap_s=600.0), "CGUARD 13:05 23k rebilled, pause 10 min — s1"),
+    (_short_row(cold=True, miss_delta=23000, gap_s=59.0), "CGUARD 13:05 23k rebilled, unexplained — s1"),
+    (_short_row(cold=True, miss_delta=2000, gap_s=3600.0), "CGUARD 13:05 2k rebilled, pause 1 h — s1"),
     (_short_row(evaluable=False, cause="model_switch", cache_read_tokens=58000), None),
     (_short_row(evaluable=False, cause="model_switch", prompt_tokens=None), None),
-    (_short_row(evaluable=False, cause="model_switch", cache_read_tokens=0), "CGUARD 13:05 60k rebilled, model changed"),
+    (_short_row(evaluable=False, cause="model_switch", cache_read_tokens=0), "CGUARD 13:05 60k rebilled, model changed — s1"),
     (_short_row(evaluable=False, cause="start"), None),
-    (_short_row(evaluable=False, cause="rewrite"), "CGUARD 13:05 37k rebilled, context changed"),
+    (_short_row(evaluable=False, cause="rewrite"), "CGUARD 13:05 37k rebilled, context changed — s1"),
     (_short_row(evaluable=False, cause="rewrite", prompt_tokens=40000, prev_prompt_tokens=100000, cache_read_tokens=0),
-     "CGUARD 13:05 40k rebilled, Hermes compacted"),
+     "CGUARD 13:05 40k rebilled, Hermes compacted — s1"),
     (_short_row(evaluable=False, api_mode="unknown"), None),
     (_short_row(evaluable=False, cache_read_tokens=0, needs_hits=2), None),  # too new: no line
     (_short_row(evaluable=False, cache_read_tokens=0), None),
@@ -679,16 +577,62 @@ def test_result_line_text(env, row, text):
     assert _line(env, row) == text
 
 
-def test_result_lines_fit_the_status_bar(env):
-    assert len(_line(env, _short_row(cold=True, miss_delta=23000, gap_s=600.0))) <= 45
-    assert len(_line(env, _short_row(evaluable=False, cause="rewrite", part="reasoning", cache_read_tokens=0))) <= 45
+def test_result_lines_fit_the_status_bar_before_the_chat_name(env):
+    assert len(_line(env, _short_row(cold=True, miss_delta=23000, gap_s=600.0)).split(" — ")[0]) <= 45
+    line = _line(env, _short_row(evaluable=False, cause="rewrite", part="reasoning", cache_read_tokens=0))
+    assert len(line.split(" — ")[0]) <= 45
 
 
-def test_a_row_with_no_usage_queues_the_notice_once_per_chat(env):
+def _titled(env, sid, title):
+    con = env.db()
+    con.execute("create table if not exists sessions (id text, title text)")
+    con.execute("insert into sessions values (?, ?)", (sid, title))
+    con.commit()
+    con.close()
+
+
+_LOSS = _short_row(cold=True, miss_delta=23000, gap_s=600.0)
+
+
+def test_result_line_names_the_chat_by_its_title(env):
+    _titled(env, "s1", "Refactor the  parser\n")
+    assert _line(env, _LOSS) == 'CGUARD 13:05 23k rebilled, pause 10 min — "Refactor the parser"'
+
+
+def test_a_long_chat_title_is_cut_to_40_characters(env):
+    _titled(env, "s1", "A very long chat title that goes on and on about the report")
+    name = _line(env, _LOSS).split(" — ")[1]
+    assert name == '"A very long chat title that goes on and…"' and len(name) == 42
+
+
+def test_the_no_cache_notice_names_the_chat_too(env):
+    _titled(env, "s1", "Try the new model")
     row = _short_row(evaluable=False, cause="usage_missing", prompt_tokens=None, cache_read_tokens=None)
-    assert _line(env, row) == "CGUARD 13:05 no cache numbers from this model"
+    assert _line(env, row) == 'CGUARD 13:05 no cache numbers from m1 — "Try the new model"'
+
+
+@pytest.mark.parametrize("sid, shown", [
+    ("20261212_202250_0a0701", "20261212_202250_0a0701"),  # a terminal chat: whole, it holds its start time
+    ("local-bcbd1d3d6378c349118b56fb316ea9315bc0a6153bf4d83e31e0ad7a64508258", "local-bcbd1d3d"),  # Desktop
+])
+def test_a_chat_with_no_title_gets_its_short_id(env, sid, shown):
+    assert not env.plugin._state_db_path().exists()
+    assert _line(env, _LOSS, sid=sid).endswith(f" — {shown}")
+    _titled(env, "other", "Another chat")  # a state.db without this chat
+    assert _line(env, _LOSS, sid=sid).endswith(f" — {shown}")
+
+
+def test_a_broken_state_db_still_gives_the_line(env):
+    env.plugin._state_db_path().write_text("not a database", encoding="utf-8")
+    assert _line(env, _LOSS) == "CGUARD 13:05 23k rebilled, pause 10 min — s1"
+
+
+def test_a_row_with_no_usage_queues_the_notice_once_per_model(env):
+    row = _short_row(evaluable=False, cause="usage_missing", prompt_tokens=None, cache_read_tokens=None)
+    assert _line(env, row) == "CGUARD 13:05 no cache numbers from m1 — s1"
     assert _line(env, row) is None
-    assert _line(env, row, sid="s2").endswith("no cache numbers from this model")
+    assert _line(env, row, sid="s2") is None  # same model, another chat: nothing
+    assert _line(env, {**row, "model": "p/m2"}, sid="s3") == "CGUARD 13:05 no cache numbers from m2 — s3"
 
 
 def _msgs(n, mid="middle"):
@@ -807,7 +751,7 @@ def test_hash_function_crash_does_not_touch_the_request(env, monkeypatch):
     p = env.plugin
     monkeypatch.setattr(p, "_fingerprint", lambda *a: 1 / 0)
     msgs = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "A"},
-            {"role": "user", "content": HELD}, {"role": "assistant", "content": p._block_text(60000, "p/m1", None, 700.0, "s")}]
+            {"role": "user", "content": HELD}, {"role": "assistant", "content": _blocked(p)}]
     out = p._on_llm_request(request={"messages": msgs}, session_id="s", platform="cli")
     assert out["request"]["messages"] == msgs[:2]  # still cleaned
     assert _call(env, _msgs(4), 1)["cause"] == "start"
@@ -1166,8 +1110,8 @@ def test_the_result_line_names_the_changed_part(env, part, label, prompt, read, 
     if part == "messages":
         row["first_msg"] = 12
     line = _line(env, row)
-    assert line == (text + label if text else None)
-    assert line is None or len(line) <= 45
+    assert line == (text + label + " — s1" if text else None)
+    assert line is None or len(line.split(" — ")[0]) <= 45
 
 
 def test_bedrock_cache_point_moving_between_calls_is_not_a_change(env):
@@ -1182,7 +1126,7 @@ def test_bedrock_cache_point_moving_between_calls_is_not_a_change(env):
 def _history(p):
     """A realistic chat: text and list contents, a tool call, a BLOCKED pair, notes on replies."""
     note = "\n\n" + p._PREFIX + " result: 5k reused"
-    blocked = p._block_text(60000, "p/m1", None, 700.0, "s1")
+    blocked = _blocked(p)
     return [
         {"role": "system", "content": "You are helpful."},
         {"role": "user", "content": "Plan the trip."},
@@ -1229,7 +1173,7 @@ def test_growing_history_keeps_identical_cleaned_prefix(env):
         {"role": "assistant", "content": "Welcome." + "\n\n" + p._PREFIX + " result: 2k reused"},
         {"role": "user", "content": "Bye"},
         {"role": "user", "content": p._WITHHELD},
-        {"role": "assistant", "content": p._block_text(60000, "p/m1", None, 900.0, "s1")},
+        {"role": "assistant", "content": _blocked(p)},
         {"role": "user", "content": "Bye"},
         {"role": "assistant", "content": "Bye!"},
     ]
@@ -1265,7 +1209,6 @@ def test_every_provider_return_is_recorded_before_intake_even_without_usage(env,
 
 
 def install_normalizer(monkeypatch):
-    import sys
     from types import ModuleType, SimpleNamespace
     calls = []
     def normalize(raw, *, provider, api_mode):
@@ -1425,221 +1368,22 @@ def test_concurrent_returns_have_complete_rows_and_atomic_session_state(env, mon
     assert not list((env.home/'cacheguard/sessions').glob('*.tmp'))
 
 
-# ------------------------------------------------- pre_llm_call: the block --
+# -------------------------------- history cleaning: old BLOCKED replies and withheld lines --
 
 HELD = "[Message withheld: a pre_llm_call policy hook blocked it.]"
 RETRY_LINE = "\nTo send it anyway: /retry, or send it again.\nOr start /new and paste it. Session ID: s1"
 
 
-def _hook(env, text="x" * 240000, *, session_id="s1", model="m1", platform="cli", task_id=None, history=None,
-          **extra):
-    """Call the pre_llm_call hook the way Hermes does (bare model name, last history item = the message)."""
-    return env.plugin._on_pre_llm_call(
-        conversation_history=history if history is not None else [{"role": "user", "content": text}],
-        user_message=text, session_id=session_id, task_id=task_id or session_id, model=model, platform=platform,
-        is_first_turn=False, sender_id=None, turn_id="t1", parent_session_id=None, **extra)
+def _marks(env, *texts):
+    """Write blocked.json the way an older version did: the hashes of its provider BLOCKED replies."""
+    (env.plugin._state_dir() / "blocked.json").write_text(
+        json.dumps({"hashes": [env.plugin._text_hash(text.strip()) for text in texts]}), encoding="utf-8")
 
 
-def _blockable(env, **kw):
-    """A chat idle for an hour: a pause, never a block."""
-    seed_session(env, ago=3600, prompt_tokens=60000, **kw)
-
-
-def _switch_chat(env, session_id="s1"):
-    """A chat that last asked for `old`: `_hook(env, model="new")` is then a real model switch."""
-    put_session(env.plugin, session_id, {"last_api_ts": time.time() - 10, "model": "p/old", "asked_model": "old",
-                                         "prompt_tokens": 60000})
-
-
-def _switchable(env):
-    _switch_chat(env)
-
-
-def test_hook_a_pause_alone_never_blocks(env):
-    _blockable(env)
-    assert _hook(env) is None
+def test_a_pause_alone_sends(env):
+    seed_session(env, ago=3600, prompt_tokens=60000)
     out, called, sentinel = run_middleware(env)
     assert called and out is sentinel
-
-
-@pytest.mark.parametrize("start", [
-    '[IMPORTANT: Background process proc_1 completed normally (exit code 0).\nCommand: npm ci\nOutput:\n',
-    '[IMPORTANT: Background process proc_1 matched watch pattern "ready".\nCommand: x\nMatched output:\n',
-    '[IMPORTANT: 2 background processes completed. Treat these results as one batch.]\n\n',
-    '[IMPORTANT: Watch patterns disabled for process proc_1 \u2014 too many matches.]\n',
-    '[IMPORTANT: Watch-pattern overflow: >15 notifications in 10s.]\n',
-    '[Background process proc_1 heartbeat #2 \u2014 still running after 5m (next in 60s).\nOutput:\n',
-    '[ASYNC DELEGATION COMPLETE \u2014 d1]\nA background subagent you dispatched earlier has finished.\n',
-    '[ASYNC DELEGATION BATCH COMPLETE \u2014 d1]\n',
-    '[ASYNC DELEGATION TASK FAILED \u2014 d1, task 1/3]\n',
-    '[/loop wakeup #3, every 5m]\nRecurring task: check the build\n',
-    '[Continuing toward your standing goal]\nGoal: ship it\n',
-    '[Continuing toward your standing goal \u2014 a quality gate failed]\nGoal: ship it\n',
-    '[Heartbeat \u2014 recurring instruction, fires every 1h]\ncheck mail\n',
-    '[System note: The previous turn was interrupted by a gateway restart; the gateway is now back online. ]',
-    '  \n[important: background process proc_1 completed normally]\n',
-])
-def test_hook_a_hermes_notice_passes_after_a_model_switch(env, start):
-    _switchable(env)
-    assert _hook(env, start + "x" * 240000, model="new") is None
-
-
-def test_hook_a_message_after_a_notice_is_still_blocked(env):
-    _switchable(env)
-    assert _hook(env, "[IMPORTANT: Background process p done]" + "x" * 240000, model="new") is None
-    assert _hook(env, model="new")["action"] == "block"
-
-
-def test_hook_a_notice_does_not_use_up_the_resend(env):
-    _switchable(env)
-    assert _hook(env, model="new")["action"] == "block"
-    assert _hook(env, "[IMPORTANT: Background process p done]" + "x" * 240000, model="new") is None
-    assert _hook(env, model="new") is None  # the resend of the blocked text still passes
-
-
-@pytest.mark.parametrize("text", [
-    "see [IMPORTANT: Background process p done] " + "x" * 240000,
-    "[IMPORTANT: look at this] " + "x" * 240000,
-    "[Background process notes] " + "x" * 240000,
-    "[System note: Your previous turn was interrupted] " + "x" * 240000,
-])
-def test_hook_a_message_that_only_looks_like_a_notice_is_blocked(env, text):
-    _switchable(env)
-    assert _hook(env, text, model="new")["action"] == "block"
-
-
-def test_hook_a_different_text_is_evaluated_again(env):
-    _switchable(env)
-    assert _hook(env, model="new")["action"] == "block"
-    _switch_chat(env)
-    assert _hook(env, "y" * 240000, model="new")["action"] == "block"
-    assert _hook(env, "y" * 240000, model="new") is None
-    _switch_chat(env)
-    assert _hook(env, "small", model="new")["action"] == "block"  # no size floor
-
-
-def test_hook_resend_is_per_session(env):
-    _switchable(env)
-    _switch_chat(env, "s2")
-    assert _hook(env, model="new")["action"] == "block"
-    assert _hook(env, session_id="s2", model="new")["action"] == "block"
-    _switch_chat(env)
-    assert _hook(env, model="new") is None
-
-
-@pytest.mark.parametrize("platform", ["cli", "tui", "desktop", "webui", "telegram", "some-new-chat-app"])
-def test_hook_every_surface_blocks_a_model_switch(env, platform):
-    _switch_chat(env)
-    assert _hook(env, platform=platform, model="new")["action"] == "block"
-
-
-def test_hook_single_query_is_never_blocked(env, monkeypatch):
-    _switchable(env)
-    monkeypatch.setattr(env.plugin, "_single_query", lambda: True)
-    assert _hook(env, model="new") is None
-
-
-@pytest.mark.parametrize("platform", ["cron", "kanban", "api_server"])
-def test_hook_unattended_is_left_alone(env, platform):
-    _switchable(env)
-    assert _hook(env, platform=platform, model="new") is None
-
-
-def test_hook_kanban_worker_on_cli_is_left_alone(env, monkeypatch):
-    _switchable(env)
-    monkeypatch.setenv("HERMES_KANBAN_TASK", "t1")
-    assert _hook(env, model="new") is None
-
-
-def test_hook_auxiliary_call_is_left_alone(env):
-    _switchable(env)
-    assert _hook(env, task_id="other", model="new") is None
-
-
-@pytest.mark.parametrize("content", [
-    [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}],
-    [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}],
-])
-def test_hook_media_in_the_message_is_never_blocked(env, content):
-    _switchable(env)
-    assert _hook(env, history=[{"role": "user", "content": content}], model="new") is None
-
-
-def test_hook_an_image_passed_as_a_list_like_the_tui_is_never_blocked(env):
-    _switchable(env)
-    content = [{"type": "text", "text": "x" * 240000},
-               {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]
-    assert env.plugin._on_pre_llm_call(
-        conversation_history=[{"role": "user", "content": content}], user_message=content, session_id="s1",
-        task_id="s1", model="new", platform="tui", is_first_turn=False, sender_id=None, turn_id="t1",
-        parent_session_id=None) is None
-
-
-def test_hook_plain_text_is_blocked_with_the_retry_text(env):
-    _switchable(env)
-    assert _hook(env, model="new")["message"].endswith(RETRY_LINE)
-
-
-def test_hook_ignores_content_that_is_not_a_list_or_text(env):
-    _switchable(env)
-    assert _hook(env, history=[{"role": "user", "content": None}], model="new") is None
-
-
-def test_hook_session_id_is_written_on_one_line(env):
-    _switchable(env)
-    _switch_chat(env, 'a"b\nc')
-    out = _hook(env, session_id='a"b\nc', model="new")
-    assert out["message"].endswith(' Session ID: a\\"b\\nc') and out["message"].count("\n") == 2
-
-
-def test_hook_text_parts_are_blocked_like_a_string(env):
-    _switchable(env)
-    parts = [{"type": "text", "text": "x" * 240000}]
-    assert _hook(env, history=[{"role": "user", "content": parts}], model="new")["action"] == "block"
-
-
-def test_hook_api_mode_change_is_not_a_model_change(env):
-    put_session(env.plugin, "s1", {"last_api_ts": time.time() - 10, "model": "p/m1", "asked_model": "m1",
-                                   "api_mode": "chat_completions"})
-    assert _hook(env, model="m1") is None
-
-
-def test_hook_unknown_session_is_not_blocked(env):
-    assert _hook(env, session_id="never-seen") is None
-
-
-@pytest.mark.parametrize("history", [None, [], "x", [None], [{"role": "user"}]])
-def test_hook_odd_history_lets_it_go(env, history):
-    _switchable(env)
-    assert env.plugin._on_pre_llm_call(conversation_history=history, user_message="x" * 240000,
-                                       session_id="s1", task_id="s1", model="new", platform="cli") is None
-
-
-def test_hook_internal_error_lets_it_go(env, monkeypatch):
-    _switchable(env)
-
-    def boom(*a, **k):
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(env.plugin, "_asked_model_changed", boom)
-    assert _hook(env, model="new") is None
-
-
-def test_hook_lets_it_go_when_the_middleware_is_off(env, monkeypatch):
-    _switchable(env)
-    monkeypatch.setitem(env.plugin._H["checks"], "middleware", (False, "llm_execution: missing"))
-    assert _hook(env, model="new") is None
-
-
-def test_hook_lets_it_go_when_llm_request_is_off(env, monkeypatch):
-    _switchable(env)
-    monkeypatch.setitem(env.plugin._H["checks"], "llm_request", (False, "missing"))
-    assert _hook(env, model="new") is None  # the BLOCKED reply could not be kept from the model
-
-
-def test_hook_garbage_arguments_let_it_go(env):
-    assert env.plugin._on_pre_llm_call() is None
-    assert env.plugin._on_pre_llm_call(session_id=["bad"], user_message=3) is None
 
 
 def test_clean_history_drops_a_withheld_message_and_our_reply(env):
@@ -1676,21 +1420,6 @@ def test_clean_history_drops_only_the_withheld_row_and_the_typed_row_above(env):
 
 def test_withheld_line_matches_hermes_text(env):
     assert HELD == env.plugin._WITHHELD
-
-
-def test_hook_web_ui_retry_sends_the_withheld_line_and_passes(env):
-    _switchable(env)
-    assert _hook(env, model="new")["action"] == "block"
-    history = [{"role": "user", "content": "x" * 240000}, {"role": "user", "content": "[Workspace::v1: /w]\n" + HELD}]
-    assert _hook(env, HELD, history=history, model="new") is None  # the resend: not evaluated again
-    _switch_chat(env)
-    assert _hook(env, HELD, history=history, model="new")["action"] == "block"  # and the pass is used up
-
-
-def test_hook_withheld_line_with_nothing_held_is_checked_like_any_message(env):
-    _switchable(env)
-    history = [{"role": "user", "content": "x" * 240000}, {"role": "user", "content": HELD}]
-    assert _hook(env, HELD, history=history, model="new")["action"] == "block"
 
 
 @pytest.mark.parametrize("content, want", [
@@ -1754,382 +1483,7 @@ def test_llm_request_returns_the_request_without_the_withheld_line(env):
     assert env.plugin._on_llm_request(request={"messages": items[:2]}, session_id="s1", platform="cli") is None
 
 
-# ------------------------------------------- llm_execution: the provider-change block --
-
-ROUTE_A = ["custom", "a.invalid", "m1"]
-
-
-def _provider_chat(env, session_id="s1", **extra):
-    """A large chat whose last answered call used model m1 on a.invalid."""
-    put_session(env.plugin, session_id, {"last_api_ts": time.time() - 10, "model": "custom/m1",
-                                         "asked_model": "m1", "prompt_tokens": 60000, "route": ROUTE_A, **extra})
-
-
-def _llm(env, *, session_id="s1", provider="custom", base_url="http://b.invalid/v1", model="m1", turn="t1",
-         api_mode="chat_completions", count=1, platform="cli", task_id=None, request=None, reply=None):
-    """The llm_execution middleware, once: (number of provider calls, what it returned)."""
-    calls = []
-
-    def next_call():
-        calls.append(1)
-        return reply if reply is not None else {"usage": None}
-
-    out = env.plugin._on_llm_execution(
-        next_call=next_call, request=request if request is not None else big_request(), session_id=session_id,
-        task_id=task_id or session_id, turn_id=turn, api_request_id=f"{turn}:{count}", api_call_count=count,
-        platform=platform, provider=provider, base_url=base_url, model=model, api_mode=api_mode)
-    return len(calls), out
-
-
-def _provider_turn(env, text="x" * 240000, *, turn="t1", history=None, **llm):
-    """One user turn: pre_llm_call, then (unless it blocked) the first provider call."""
-    sid, platform = llm.get("session_id", "s1"), llm.get("platform", "cli")
-    veto = env.plugin._on_pre_llm_call(
-        conversation_history=history if history is not None else [{"role": "user", "content": text}],
-        user_message=text, session_id=sid, task_id=sid, turn_id=turn, model=llm.get("model", "m1"), platform=platform)
-    if veto:
-        return 0, veto["message"]
-    return _llm(env, turn=turn, **llm)
-
-
-def _blocked_text(out):
-    return out.choices[0].message.content
-
-
-def test_a_provider_change_is_blocked_without_a_provider_call(env):
-    _provider_chat(env)
-    calls, out = _provider_turn(env, request={"messages": []})
-    assert calls == 0 and out.usage is None and out.choices[0].finish_reason == "stop"
-    assert out.choices[0].message.tool_calls is None
-    text = _blocked_text(out)
-    assert text.startswith("[CACHEGUARD] BLOCKED · ")
-    assert " · provider changed a.invalid → b.invalid · ~60k tokens may be rebilled" in text
-    assert text.endswith(RETRY_LINE) and "/compress" not in text
-
-
-def test_a_provider_block_names_the_provider(env):
-    _provider_chat(env)
-    _, out = _provider_turn(env, provider="openrouter", base_url="https://openrouter.ai/api/v1")
-    assert " · provider changed a.invalid → openrouter · ~60k tokens may be rebilled" in _blocked_text(out)
-
-
-def test_the_anthropic_shape_of_the_blocked_reply(env):
-    _provider_chat(env)
-    calls, out = _provider_turn(env, api_mode="anthropic_messages")
-    assert calls == 0 and out.usage is None and out.stop_reason == "end_turn"
-    assert out.content[0].type == "text" and out.content[0].text.startswith("[CACHEGUARD] BLOCKED")
-
-
-def test_an_api_mode_without_a_known_reply_shape_is_sent(env):
-    _provider_chat(env)
-    assert _provider_turn(env, api_mode="codex_responses")[0] == 1
-
-
-def test_the_resend_passes_once_and_the_next_message_too(env):
-    _provider_chat(env)
-    assert _provider_turn(env, "same")[0] == 0
-    assert _provider_turn(env, "same", turn="t2")[0] == 1
-    assert _provider_turn(env, "next", turn="t3")[0] == 1
-
-
-def test_after_a_restart_the_resend_still_passes(env):
-    _provider_chat(env)
-    assert _provider_turn(env)[0] == 0
-    env.plugin._TURN.clear()
-    env.plugin._HELD.clear()
-    assert _provider_turn(env, turn="t2")[0] == 1
-
-
-def test_after_a_block_the_old_provider_passes_and_a_third_one_is_blocked(env):
-    _provider_chat(env)
-    assert _provider_turn(env)[0] == 0
-    assert _provider_turn(env, turn="t2", base_url="http://c.invalid/v1")[0] == 0
-    assert _provider_turn(env, turn="t3", base_url="http://a.invalid/v1")[0] == 1
-
-
-def test_an_answered_call_stores_its_route_and_the_next_change_is_checked(env):
-    _provider_chat(env)
-    assert _provider_turn(env)[0] == 0
-    assert _provider_turn(env, turn="t2")[0] == 1
-    rec = env.plugin._get_session("s1")
-    assert rec["route"] == ["custom", "b.invalid", "m1"] and "route_told" not in rec
-    assert _provider_turn(env, turn="t3", base_url="http://a.invalid/v1")[0] == 0
-
-
-def test_a_background_call_does_not_move_the_stored_route(env):
-    _provider_chat(env)
-    assert _llm(env, task_id="bg")[0] == 1
-    assert env.plugin._get_session("s1")["route"] == ROUTE_A
-
-
-@pytest.mark.parametrize("restart", [False, True])
-def test_provider_and_model_change_is_blocked_once_by_the_model_check(env, restart):
-    _provider_chat(env)
-    calls, text = _provider_turn(env, model="m2")
-    assert calls == 0 and "model changed custom/m1 → m2" in text
-    if restart:
-        env.plugin._HELD.clear()
-    assert _provider_turn(env, turn="t2", model="m2")[0] == 1
-
-
-def test_a_model_change_on_the_same_provider_is_not_a_provider_change(env):
-    _provider_chat(env)
-    assert _provider_turn(env, model="m2")[0] == 0
-    assert _provider_turn(env, turn="t2", model="m2", base_url="http://a.invalid/v1")[0] == 1
-
-
-@pytest.mark.parametrize("old, provider, base_url", [
-    (ROUTE_A, "custom", "http://a.invalid/other/v1"),  # same address, another path
-    (ROUTE_A, "hosta", "http://a.invalid/v1"),  # the same address under its config name
-    (["copilot", "api.one.invalid", "m1"], "copilot", "https://api.two.invalid"),  # same name, the address moved
-    (["bedrock", "", "m1"], "bedrock", ""),
-    (["", "a.invalid", "m1"], "openrouter", "https://openrouter.ai/api/v1"),
-    (None, "custom", "http://b.invalid/v1"),  # nothing stored
-    ("junk", "custom", "http://b.invalid/v1"),
-])
-def test_what_is_not_a_clear_provider_change_is_sent(env, old, provider, base_url):
-    _provider_chat(env, route=old)
-    assert _provider_turn(env, provider=provider, base_url=base_url)[0] == 1
-
-
-# A provider+model Hermes may pick by itself (fallback chain, voice model): not told apart from a user switch.
-def _picks(model="m1"):
-    return [
-        {"fallback_providers": [{"provider": "backup", "model": model}]},
-        {"fallback_providers": [{"provider": "custom", "model": model, "base_url": "http://b.invalid/v1"}]},
-        {"fallback_providers": [{"provider": "custom:hostb", "model": model}],
-         "providers": {"hostb": {"base_url": "http://b.invalid/v1"}}},
-        {"auxiliary": {"voice_chat": {"provider": "auto", "model": model, "base_url": "http://b.invalid/v1"}}},
-    ]
-
-
-@pytest.mark.parametrize("hermes", _picks())
-def test_a_change_to_a_pair_hermes_may_pick_is_sent(env, hermes):
-    """A turn that starts on the fallback, or a fallback chosen before the first call."""
-    _provider_chat(env)
-    env.hermes_config = hermes
-    assert _provider_turn(env, provider="backup")[0] == 1
-
-
-@pytest.mark.parametrize("hermes", _picks())
-def test_the_way_back_from_a_pair_hermes_may_pick_is_sent(env, hermes):
-    _provider_chat(env, route=["backup", "b.invalid", "m1"])
-    env.hermes_config = hermes
-    assert _provider_turn(env, base_url="http://a.invalid/v1")[0] == 1
-
-
-@pytest.mark.parametrize("hermes", _picks("other-model"))
-@pytest.mark.parametrize("way_back", [False, True])
-def test_the_same_provider_with_another_model_than_the_entry_is_blocked(env, hermes, way_back):
-    _provider_chat(env, route=["backup", "b.invalid", "m1"] if way_back else ROUTE_A)
-    env.hermes_config = hermes
-    over = {"base_url": "http://a.invalid/v1"} if way_back else {"provider": "backup"}
-    assert _provider_turn(env, **over)[0] == 0
-
-
-def test_leaving_the_fallback_provider_with_another_model_is_blocked(env):
-    """Fallback = openrouter + f. The user moves model m1 from openrouter to another provider."""
-    _provider_chat(env, route=["openrouter", "openrouter.ai", "m1"])
-    env.hermes_config = {"fallback_providers": [{"provider": "openrouter", "model": "f"}]}
-    assert _provider_turn(env)[0] == 0
-
-
-def test_the_provider_of_one_entry_and_the_model_of_another_do_not_make_a_pair(env):
-    _provider_chat(env)
-    env.hermes_config = {"fallback_providers": [{"provider": "backup", "model": "f"},
-                                                {"provider": "elsewhere", "model": "m1"}]}
-    assert _provider_turn(env, provider="backup")[0] == 0
-
-
-@pytest.mark.parametrize("spelled, used", [
-    ("vendor/m1", "m1"), ("m1", "vendor/m1"), ("M1", "m1"), ("m-1.5", "m-1-5"), (" m1 ", "m1"),
-    ("nickname", "m1"),  # an alias only Hermes' normalizer knows
-])
-@pytest.mark.parametrize("way_back", [False, True])
-def test_another_spelling_of_the_entry_model_is_the_same_model(env, spelled, used, way_back):
-    _provider_chat(env, route=["backup", "b.invalid", used] if way_back else ["custom", "a.invalid", used],
-                   model=f"custom/{used}", asked_model=used)
-    env.hermes_config = {"fallback_providers": [{"provider": "backup", "model": spelled}]}
-    over = {"base_url": "http://a.invalid/v1"} if way_back else {"provider": "backup"}
-    assert _provider_turn(env, model=used, **over)[0] == 1
-
-
-def test_a_voice_entry_with_no_model_exempts_the_whole_provider(env):
-    _provider_chat(env)
-    env.hermes_config = {"auxiliary": {"voice_chat": {"provider": "backup", "model": ""}}}  # Hermes picks it
-    assert _provider_turn(env, provider="backup")[0] == 1
-
-
-def test_a_nous_entry_exempts_only_its_own_model(env):
-    _provider_chat(env)
-    env.hermes_config = {"fallback_providers": [{"provider": "nous", "model": "f"}]}
-    assert _provider_turn(env, provider="nous")[0] == 0
-
-
-def test_an_unknown_model_on_the_old_route_counts_as_the_same(env):
-    _provider_chat(env, route=["backup", "b.invalid", ""])
-    env.hermes_config = {"fallback_providers": [{"provider": "backup", "model": "f"}]}
-    assert _provider_turn(env, base_url="http://a.invalid/v1")[0] == 1
-
-
-def test_the_old_route_holds_the_pair_of_the_last_answered_call(env):
-    """Primary fails, the fallback answers in the same turn: the way back is judged on the fallback's pair."""
-    _provider_chat(env)
-    env.hermes_config = {"fallback_providers": [{"provider": "backup", "model": "f"}]}
-    with pytest.raises(ValueError):
-        env.plugin._on_llm_execution(next_call=lambda: (_ for _ in ()).throw(ValueError()), request=big_request(),
-                                     session_id="s1", turn_id="t1", api_call_count=1, platform="cli",
-                                     provider="custom", base_url="http://a.invalid/v1", model="m1",
-                                     api_mode="chat_completions")
-    assert _llm(env, provider="backup", model="f")[0] == 1
-    assert env.plugin._get_session("s1")["route"] == ["backup", "b.invalid", "f"]
-    assert _llm(env, provider="custom", base_url="http://a.invalid/v1", model="m1", turn="t2")[0] == 1
-
-
-@pytest.mark.parametrize("entry, provider, base_url", [
-    ({"provider": "claude", "model": "m1"}, "anthropic", "https://api.anthropic.com"),
-    ({"provider": "openai", "model": "m1"}, "custom", "https://api.openai.com/v1"),
-    ({"provider": "openai", "model": "m1"}, "openai", "https://elsewhere.invalid/v1"),
-])
-def test_a_fallback_entry_under_another_name_is_recognized(env, entry, provider, base_url):
-    _provider_chat(env)
-    env.hermes_config = {"fallback_providers": [entry]}
-    assert _provider_turn(env, provider=provider, base_url=base_url)[0] == 1
-
-
-def test_a_fallback_entry_is_known_by_the_id_hermes_resolves_it_to(env):
-    """A fallback taken before the agent exists carries the resolved provider id."""
-    _provider_chat(env)
-    env.hermes_config = {"fallback_providers": [{"provider": "google", "model": "m1"}]}
-    assert _provider_turn(env, provider="gemini")[0] == 1
-
-
-def test_a_change_outside_the_fallback_chain_is_still_blocked(env):
-    _provider_chat(env)
-    env.hermes_config = {"fallback_providers": [{"provider": "backup", "model": "m1", "base_url": "http://c.invalid/v1"}],
-                         "auxiliary": {"voice_chat": {"provider": "auto", "model": ""}}}
-    assert _provider_turn(env)[0] == 0
-
-
-def test_only_the_first_call_of_a_turn_is_checked(env):
-    """A retry or a fallback inside a turn repeats api_call_count 1."""
-    _provider_chat(env)
-    assert _provider_turn(env, base_url="http://a.invalid/v1", reply=object())[0] == 1
-    assert _llm(env)[0] == 1
-
-
-def test_a_call_after_a_tool_round_is_not_checked(env):
-    _provider_chat(env)
-    assert _provider_turn(env, count=2)[0] == 1
-
-
-def test_a_turn_without_pre_llm_call_is_sent(env):
-    """Side forks (background review, /btw) skip the hook."""
-    _provider_chat(env)
-    assert _llm(env)[0] == 1
-    env.plugin._on_pre_llm_call(session_id="s1", turn_id="other", user_message="x", model="m1", platform="cli",
-                                conversation_history=[{"role": "user", "content": "x"}])
-    assert _llm(env, turn="t9")[0] == 1
-
-
-def test_a_hermes_notice_passes_after_a_provider_change(env):
-    _provider_chat(env)
-    assert _provider_turn(env, "[IMPORTANT: Background process p done]" + "x" * 240000)[0] == 1
-
-
-@pytest.mark.parametrize("settings, over", [
-    ({"mode": "log"}, {}),
-    ({"block_model_change": False}, {}),
-    ({}, {"platform": "cron"}),
-])
-def test_a_provider_change_is_sent_when_not_to_be_blocked(env, settings, over):
-    _provider_chat(env)
-    env.config.update(settings)
-    assert _provider_turn(env, **over)[0] == 1
-
-
-@pytest.mark.parametrize("platform", ["cli", "telegram", "webui"])
-def test_a_provider_change_is_blocked_on_every_surface(env, platform):
-    _provider_chat(env)
-    assert _provider_turn(env, platform=platform)[0] == 0
-
-
-def test_a_provider_change_is_blocked_in_a_small_chat_too(env):
-    _provider_chat(env, prompt_tokens=2000)
-    calls, out = _provider_turn(env)
-    assert calls == 0 and "~2k tokens may be rebilled" in _blocked_text(out)
-
-
-def test_a_provider_change_in_a_chat_with_no_measured_prompt_is_sent(env):
-    _provider_chat(env, prompt_tokens=0)
-    assert _provider_turn(env)[0] == 1
-
-
-def test_a_run_with_no_screen_sends_a_provider_change(env, monkeypatch):
-    _provider_chat(env)
-    monkeypatch.setattr(env.plugin.confirm, "_single_query", lambda: True)
-    assert _provider_turn(env)[0] == 1
-
-
-def test_an_image_is_never_blocked_after_a_provider_change(env):
-    _provider_chat(env)
-    history = [{"role": "user", "content": [{"type": "text", "text": "x"},
-                                            {"type": "image_url", "image_url": {"url": "data:x"}}]}]
-    assert _provider_turn(env, history=history)[0] == 1
-
-
-@pytest.mark.parametrize("name", ["_route_block", "_hermes_may_pick", "_model_names", "_fake_reply", "_add_mark", "_route"])
-def test_an_error_in_the_provider_check_sends_once(env, monkeypatch, name):
-    _provider_chat(env)
-    env.hermes_config = {"fallback_providers": [{"provider": "custom", "model": "f", "base_url": "http://b.invalid/v1"}]}
-
-    def boom(*a, **k):
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(env.plugin.guard, name, boom)
-    assert _provider_turn(env)[0] == 1
-
-
-@pytest.mark.parametrize("module, name", [("hermes_cli.config", "load_config"),
-                                          ("hermes_cli.fallback_config", "get_fallback_chain"),
-                                          ("hermes_cli.model_normalize", "normalize_model_for_provider")])
-def test_an_unreadable_fallback_chain_sends_once(env, monkeypatch, module, name):
-    _provider_chat(env)
-    env.hermes_config = {"fallback_providers": [{"provider": "custom", "model": "f", "base_url": "http://b.invalid/v1"}]}
-    monkeypatch.delattr(sys.modules[module], name)
-    assert _provider_turn(env)[0] == 1
-
-
-@pytest.mark.parametrize("failing", ["blocked.json", "s1.json"])
-def test_a_provider_block_that_cannot_be_saved_sends_once(env, monkeypatch, failing):
-    _provider_chat(env)
-    real = env.plugin.storage._write_json_atomic
-
-    def fail(path, data):
-        if path.name == failing and (failing == "blocked.json" or "route_told" in data):
-            raise OSError("disk full")
-        return real(path, data)
-
-    monkeypatch.setattr(env.plugin.storage, "_write_json_atomic", fail)
-    assert _provider_turn(env)[0] == 1
-
-
-def test_a_provider_error_after_a_passed_check_is_raised_after_one_call(env):
-    _provider_chat(env)
-    assert _provider_turn(env)[0] == 0
-    calls = []
-
-    def next_call():
-        calls.append(1)
-        raise ValueError("provider")
-
-    env.plugin._on_pre_llm_call(session_id="s1", turn_id="t2", user_message="x", model="m1", platform="cli",
-                                conversation_history=[{"role": "user", "content": "x"}])
-    with pytest.raises(ValueError):
-        env.plugin._on_llm_execution(next_call=next_call, request=big_request(), session_id="s1", turn_id="t2",
-                                     api_call_count=1, platform="cli", provider="custom",
-                                     base_url="http://b.invalid/v1", model="m1", api_mode="chat_completions")
-    assert calls == [1]
+# ------------------------------------- llm_request: old provider BLOCKED replies --
 
 
 def _clean(env, messages, session_id="s1"):
@@ -2139,21 +1493,21 @@ def _clean(env, messages, session_id="s1"):
 
 
 @pytest.mark.parametrize("as_parts", [False, True])
-def test_the_model_never_sees_a_provider_block(env, as_parts):
-    _provider_chat(env)
-    text = _blocked_text(_provider_turn(env)[1])
+def test_the_model_never_sees_an_old_provider_block(env, as_parts):
+    """A blocked.json left by an older version still names its provider BLOCKED replies."""
+    text = _blocked(env.plugin)
+    _marks(env, text)
     content = [{"type": "text", "text": text}] if as_parts else text + "\n"
     keep = [{"role": "system", "content": "s"}, {"role": "user", "content": "one"}, {"role": "assistant", "content": "two"}]
     pair = [{"role": "user", "content": "SECRET"}, {"role": "assistant", "content": content}]
     after = [{"role": "user", "content": "three"}]
-    # also from another chat id (/branch copies the history) and after a restart: the mark is in a file
-    env.plugin._TURN.clear()
+    # also from another chat id (/branch copies the history): the mark is in a file
     assert _clean(env, keep + pair + after, "branched") == keep + after
 
 
 def test_a_reply_that_only_looks_like_a_provider_block_is_kept(env):
-    _provider_chat(env)
-    text = _blocked_text(_provider_turn(env)[1])
+    text = _blocked(env.plugin)
+    _marks(env, text)
     messages = [{"role": "user", "content": "quote it"},
                 {"role": "assistant", "content": "[CACHEGUARD] BLOCKED · other text"},
                 {"role": "user", "content": "again"},
@@ -2162,8 +1516,8 @@ def test_a_reply_that_only_looks_like_a_provider_block_is_kept(env):
 
 
 def test_only_the_message_before_a_provider_block_goes_with_it(env):
-    _provider_chat(env)
-    text = _blocked_text(_provider_turn(env)[1])
+    text = _blocked(env.plugin)
+    _marks(env, text)
     messages = [{"role": "tool", "tool_call_id": "1", "content": "r"}, {"role": "assistant", "content": text}]
     assert _clean(env, messages) == messages[:1]
 
@@ -2237,16 +1591,16 @@ def test_model_change_line_is_not_shown_in_mode_log(env, monkeypatch):
 
 
 def test_model_change_line_is_shown_in_a_small_chat(env, monkeypatch):
-    assert _model_change(env, monkeypatch, prompt=3000) == ["CGUARD 13:05 3k rebilled, model changed"]
+    assert _model_change(env, monkeypatch, prompt=3000) == ["CGUARD 13:05 3k rebilled, model changed — s1"]
 
 
 def test_model_change_line_is_shown_in_a_big_chat(env, monkeypatch):
-    assert _model_change(env, monkeypatch) == ["CGUARD 13:05 60k rebilled, model changed"]
+    assert _model_change(env, monkeypatch) == ["CGUARD 13:05 60k rebilled, model changed — s1"]
 
 
 def test_unnamed_rewrite_label(env):
     row = _short_row(cause="rewrite", evaluable=False, cache_read_tokens=0)
-    assert _line(env, row) == "CGUARD 13:05 60k rebilled, context changed"
+    assert _line(env, row) == "CGUARD 13:05 60k rebilled, context changed — s1"
 
 
 def test_a_message_inserted_in_the_middle_counts(env):
@@ -2264,46 +1618,32 @@ def test_micro_summarize_marks_the_chat_as_compacted(env):
     assert _send_request(env, _chat_request(messages=_msgs(4)), 2)["part"] == "compaction"
 
 
-ONCE = ("[Note: model was just switched from old to new via Custom endpoint. "
-        "This override applies to the next turn only. Adjust your self-identification accordingly.]\n\n")
+# ------------------------------------------------------------ usage --
 
 
-def test_hermes_own_return_after_a_once_switch_is_not_blocked(env):
-    _asked(env, "p/old", "old")
-    out = _hook(env, ONCE + "x" * 240000, model="new")
-    assert out["message"].startswith(env.plugin._BLOCKED_PREFIX)  # the user's own switch: blocked
-    assert _hook(env, ONCE + "x" * 240000, model="new") is None  # the resend
-    put = env.plugin._get_session("s1")
-    put["model"] = "p/new"
-    env.plugin._write_json_atomic(env.plugin._session_file("s1"), put)
-    assert _hook(env, "next " + "x" * 240000, model="old") is None  # Hermes restored the model
-    assert "once_from" not in env.plugin._get_session("s1")
+@pytest.mark.parametrize("mode", ["log", "on"])
+def test_a_watched_call_is_counted_in_the_usage_counter(env, mode):
+    env.config["mode"] = mode
+    _send_observed(env, session_id="s1", model="m1", provider="p", usage=_usage(60000, 59000))
+    day = env.plugin._usage_day(time.time())
+    assert env.plugin._usage_by_day() == ({day: 1}, {day: 60000})
 
 
-def test_a_real_switch_back_without_once_is_still_blocked(env):
-    _asked(env, "p/old", "old")
-    assert _hook(env, "x" * 240000, model="new") is not None
-    assert _hook(env, "x" * 240000, model="new") is None
-    put = env.plugin._get_session("s1")
-    put["model"] = "p/new"
-    env.plugin._write_json_atomic(env.plugin._session_file("s1"), put)
-    assert "model changed p/new → old" in _hook(env, "back " + "x" * 240000, model="old")["message"]
+@pytest.mark.parametrize("platform", ["cron", "kanban", "api_server"])
+def test_an_unattended_call_is_not_counted_as_usage(env, platform):
+    _send_observed(env, session_id="s1", model="m1", provider="p", platform=platform, usage=_usage(60000, 59000))
+    assert env.plugin._usage_by_day() == ({}, {})
 
 
-def test_provider_return_after_a_once_switch_passes(env):
-    _provider_chat(env)
-    once = ONCE.replace("Custom endpoint", "b")
-    assert _provider_turn(env, once + "x" * 240000, model="m2", turn="t1", base_url="http://b.invalid/v1")[0] == 0
-    rec = env.plugin._get_session("s1")
-    assert rec["once_from"]["route"] == ROUTE_A
-    assert _provider_turn(env, once + "x" * 240000, model="m2", turn="t2", base_url="http://b.invalid/v1")[0] == 1
-    assert _provider_turn(env, "next", turn="t3")[0] == 1  # Hermes moved back to a.invalid, m1
+def test_a_background_call_of_a_chat_is_not_counted_as_usage(env):
+    _send_observed(env, session_id="s1", task_id="review", model="m1", provider="p", usage=_usage(60000, 59000))
+    assert env.plugin._usage_by_day() == ({}, {})
 
 
-def test_the_provider_block_needs_a_healthy_llm_request(env, monkeypatch):
-    _provider_chat(env)
-    text = "x" * 240000
-    env.plugin._on_pre_llm_call(conversation_history=[{"role": "user", "content": text}], user_message=text,
-                                session_id="s1", task_id="s1", turn_id="t1", model="m1", platform="cli")
-    monkeypatch.setitem(env.plugin._H["checks"], "llm_request", (False, "missing"))
-    assert _llm(env, turn="t1")[0] == 1
+def test_a_usage_write_error_does_not_reach_the_call(env, monkeypatch):
+    def fail(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(env.plugin.os, "replace", fail)
+    out = _send_observed(env, session_id="s1", model="m1", provider="p", usage=_usage(60000, 59000))
+    assert out is not None  # the provider's answer came back
+    assert env.plugin._usage_by_day() == ({}, {})

@@ -5,11 +5,10 @@
 #     cacheguard:
 #       settings:
 #
-# Both keys are optional. The values below are the defaults.
+# The key is optional. The value below is the default.
 
 plugins:
   entries:
     cacheguard:
       settings:
-        mode: "on"                 # log: record only, show nothing, never block. on: also show the result line, and block a model or provider change (see block_model_change). Quote it: a bare on is read as true
-        block_model_change: true   # with mode on: stop a message after a model or provider change (/cacheguard set takes on or off)
+        mode: "on"   # log: record only, show nothing. on: also show the result line. Quote it: a bare on is read as true

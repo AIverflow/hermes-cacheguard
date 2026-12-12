@@ -45,7 +45,6 @@ class Env:
         self.home = home
         self.plugin = plugin
         self.settings = {}        # plugins.entries.cacheguard.settings
-        self.hermes_config = {}   # the rest of Hermes' config.yaml (fallback chain, voice model, providers)
         self.posted = []          # texts given to ctx.post_message
         self.post_ok = True       # False: post_message returns ok=False; an Exception: it raises
 
@@ -156,24 +155,8 @@ def env(tmp_path, monkeypatch):
         "agent.usage_pricing": _mod("agent.usage_pricing", normalize_usage=normalize),
         "hermes_constants": _mod("hermes_constants", get_hermes_home=lambda: tmp_path),
         "hermes_cli": _mod("hermes_cli"),
-        # The parts of Hermes that say which providers it may pick by itself.
-        "hermes_cli.config": _mod("hermes_cli.config", load_config=lambda: e.hermes_config,
-                                  get_compatible_custom_providers=lambda cfg: [
-                                      {"name": k, **v} for k, v in (cfg.get("providers") or {}).items()]),
-        "hermes_cli.fallback_config": _mod("hermes_cli.fallback_config",
-                                           get_fallback_chain=lambda cfg: list(cfg.get("fallback_providers") or [])),
-        # like Hermes: raises for a name it does not know
-        "hermes_cli.auth": _mod("hermes_cli.auth",
-                                resolve_provider=lambda n: {"google": "gemini", "backup": "backup"}[n]),
-        "hermes_cli.model_normalize": _mod("hermes_cli.model_normalize",
-                                           normalize_model_for_provider=lambda m, p: {"nickname": "m1"}.get(m, m)),
-        "hermes_cli.providers": _mod("hermes_cli.providers",
-                                     normalize_provider=lambda n: {"claude": "anthropic"}.get(n.lower(), n.lower())),
-        "hermes_cli.runtime_provider_custom": _mod(
-            "hermes_cli.runtime_provider_custom",
-            expand_direct_api_alias=lambda p, url: ("custom", url or "https://api.openai.com/v1") if p == "openai" else (p, url)),
         "hermes_cli.middleware": _mod("hermes_cli.middleware", VALID_MIDDLEWARE={"llm_execution", "llm_request"}),
-        "hermes_cli.plugins": _mod("hermes_cli.plugins", VALID_HOOKS={"transform_llm_output", "pre_llm_call"}),
+        "hermes_cli.plugins": _mod("hermes_cli.plugins", VALID_HOOKS={"transform_llm_output"}),
     }
     def post_message(text):
         if isinstance(e.post_ok, Exception):
@@ -335,3 +318,28 @@ def pytest_collection_modifyitems(items):
     for item in items:
         if item.path.name == "test_gateway_contract.py":
             item.add_marker(pytest.mark.e2e)
+
+
+def observation(model="p/m", *, gap=90, prompt=100, read=100, expected=100,
+                cause=None, api_mode="anthropic", ts=1):
+    return {
+        "ts": ts, "model": model, "api_mode": api_mode, "gap_s": gap, "prompt_tokens": prompt,
+        "cache_read_tokens": read, "cache_write_tokens": 0,
+        "prev_prompt_tokens": expected, "cause": cause,
+    }
+
+
+def _warmup():
+    return [observation(gap=0, ts=i) for i in range(3)]  # earlier reads, so a zero read is a loss
+
+
+def _gap_rows(spec, model="p/m"):
+    """spec: [(gap, lost)] -> rows after a short warm-up."""
+    rows = _warmup()
+    rows += [observation(model=model, gap=gap, read=0 if lost else 100, ts=10 + i)
+             for i, (gap, lost) in enumerate(spec)]
+    return rows
+
+
+def _recent(**kwargs):
+    return observation(ts=time.time() - 3600, **kwargs)

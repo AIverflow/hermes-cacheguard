@@ -1,7 +1,12 @@
-import json
+"""Tests of report.py: the /cacheguard report page."""
+import os
+import re
+import time
+from datetime import datetime, timedelta
+from decimal import Decimal
 
 import pytest
-from conftest import append_observation, put_session
+from conftest import _gap_rows, observation
 
 
 @pytest.fixture(autouse=True)
@@ -9,441 +14,624 @@ def _show_small_tables(env):
     env.plugin._MIN_TABLE_CALLS = 0  # these tests use a handful of rows
 
 
-def observation(model="p/m", *, gap=90, prompt=100, read=100, expected=100,
-                cause=None, api_mode="anthropic", ts=1):
-    return {
-        "ts": ts, "model": model, "api_mode": api_mode, "gap_s": gap, "prompt_tokens": prompt,
-        "cache_read_tokens": read, "cache_write_tokens": 0,
-        "prev_prompt_tokens": expected, "cause": cause,
-    }
-
-
-def test_report_uses_seven_fixed_idle_buckets_and_excludes_short_pauses(env):
-    rows = [observation(gap=30, ts=i) for i in range(3)]
-    rows += [observation(gap=90, read=0, ts=4),
-             observation(gap=400, ts=5),
-             observation(gap=3600, read=50, ts=6),
-             observation(gap=9000, ts=7)]
+def _page(env, rows):
     env.plugin._load_observations = lambda: rows
-    out = env.plugin._cmd_show()
-    assert all(label in out for label in ('1-6m','6-21m','21-41m','41-61m','61-91m','91-121m','>2h01'))
-    assert '1-5min' not in out
-    assert "0-60s" not in out and "TOTAL" not in out and "rebilled" not in out
-    data = next(line for line in out.splitlines() if line.startswith('p/m  '))
-    import re
-    assert re.findall(r'\d+/\d+', data) == ['1/1', '0/1', '1/1', '0/1']
+    return env.plugin._page(rows)
 
 
-def test_report_cells_are_counts_with_no_percent(env):
-    env.plugin._load_observations = lambda: [observation(ts=i) for i in range(25)]
-    out = env.plugin._cmd_show("all")
-    row = next(ln for ln in out.splitlines() if ln.startswith("p/m "))
-    assert "0/25" in row and "%" not in row
-    env.plugin._load_observations = lambda: [observation(ts=i) for i in range(9)]
-    row = next(ln for ln in env.plugin._cmd_show("all").splitlines() if ln.startswith("p/m "))
-    assert "0/9" in row and "%" not in row
+DAY = 86400
 
 
-def test_bucket_boundaries_count_each_call_in_one_column(env):
-    import re
-    rows = [observation(gap=30, ts=-i) for i in range(3)]  # positives so zero reads count
-    rows += [observation(gap=gap, read=read, ts=i) for i, (gap, read) in enumerate([
-        (1259,100), (1260,0), (2459,100), (2460,0), (3659,100), (3660,0),
-        (5459,100), (5460,0), (7259,100), (7260,0),
-    ])]
-    old_rows = [{'model':'p/m', 'gap_s':row['gap_s'], 'cold':row['cache_read_tokens']==0}
-                for row in rows]
-    env.plugin._load_observations = lambda: rows + old_rows
-    data = [line for line in env.plugin._cmd_show('all').splitlines() if line.startswith('p/m  ')]
-    assert len(data) == 1  # old rows are not shown
-    assert re.findall(r'\d+/\d+', data[0]) == ['0/1', '1/2', '1/2', '1/2', '1/2', '1/1']
+def _at(day=0, hour=12):
+    """A timestamp at `hour` local time, `day` days from today (0 = today)."""
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    return (midnight + timedelta(days=day, hours=hour)).timestamp()
 
 
-def test_report_keeps_rare_cold_visible(env):
-    rows = [observation(ts=i) for i in range(2000)]
-    rows.append(observation(ts=2001, read=0))
-    env.plugin._load_observations = lambda: rows
-    assert "1/2001" in env.plugin._cmd_show('all')
+def _today():
+    return datetime.now().date()
 
 
-def test_report_aligns_long_model_and_bucket_cells(env):
-    model = "provider/" + "long-model-name-" * 5
-    env.plugin._load_observations = lambda: [observation(model, gap=9000)]
-    lines = env.plugin._cmd_show('all').splitlines()
-    header = next(line for line in lines if line.startswith('model  '))
-    data = next(line for line in lines if line.startswith(model))
-    assert header.index('>2h01') + 5 == data.index('0/1') + len('0/1')
-    assert data.startswith(model + '  ')
+def _day(day):
+    return day.strftime("%b %d")
 
 
-def test_report_hides_old_rows_without_mutation(env):
-    import copy
-    rows = [
-        {'model':'p/m', 'session_id':'old', 'gap_s':500, 'cold':True},
-        {'model':'p/m', 'session_id':'old', 'gap_s':500, 'cold':False},
-        {'model':'p/m', 'session_id':'old', 'gap_s':5, 'cold':True},
-        {'model':'p/m', 'session_id':'old', 'gap_s':None, 'cold':True},
-        observation(gap=500),
-    ]
-    before = copy.deepcopy(rows)
-    env.plugin._load_observations = lambda: rows
-    out = env.plugin._cmd_show('all')
-    assert 'historical' not in out and '0/1' in out
-    assert '1/2' not in out and '2/3' not in out
-    assert 'Older observations' not in out
-    assert rows == before
-    assert not env.plugin.evaluate_observations(rows)[0]['evaluable']
+def _loss(model, ts, tokens, cause=None, **extra):
+    """A call that lost `tokens` of a cached prompt (a pause, or a context change with `cause`)."""
+    if cause:
+        return observation(model=model, ts=ts, gap=20, prompt=tokens, read=0, expected=None, cause=cause) | extra
+    return observation(model=model, ts=ts, gap=400, prompt=tokens, read=0, expected=tokens) | extra
 
 
-def test_report_includes_zero_reads_but_guard_still_requires_two_positives(env):
-    rows = [observation(), observation(read=0), observation(cause='start'), observation(cause='rewrite'),
-            observation(cause='usage_missing', read=None),
-            observation(cause='auxiliary'), observation(gap=float('nan')),
-            observation(gap=-1), {'model':'p/m','gap_s':90,'cold':True,'cause':'auxiliary'}]
-    env.plugin._load_observations = lambda: rows
-    verdict = env.plugin.evaluate_observations(rows)[1]
-    assert not verdict['evaluable'] and verdict['cold'] is None
-    out = env.plugin._cmd_show('all')
-    assert '1/2' not in out and '0/1' in out  # the early zero read is not counted as a loss
+def _warmup(model="p/m", day=-10):
+    """Three earlier reads: a later zero read is then judged."""
+    return [observation(model=model, ts=_at(day, 1 + i), gap=0) for i in range(3)]
 
 
-def test_twelve_zero_reads_never_show_a_full_loss(env):
-    rows = [observation(gap=600, read=0, ts=i) for i in range(12)]
-    env.plugin._load_observations = lambda: rows
-    assert not any(r['evaluable'] for r in env.plugin.evaluate_observations(rows))
-    cells = env.plugin._cold_cells(env.plugin.evaluate_observations(rows))
-    assert sum(c['calls'] for c in cells.get('p/m', [])) == 0
-    assert '100%' not in env.plugin._cmd_show('all')
+def _price(env, monkeypatch, prices, seen=None):
+    def fake(provider, model):
+        if seen is not None:
+            seen.append((provider, model))
+        return prices
+    monkeypatch.setattr(env.plugin, "_list_prices", fake)
 
 
-def test_report_hides_models_without_usable_data(env):
-    env.plugin._load_observations = lambda: [observation(cause='start', gap=None)]
-    out = env.plugin._cmd_show('all')
-    assert not any(line.startswith('p/m') for line in out.splitlines())
-    assert 'nothing counted yet' in out
-    assert '(1 -)' not in out and 'unknown pause' not in out
+# ---- the page ---------------------------------------------------------------
+def test_page_of_an_empty_journal_says_so_and_has_no_chart(env):
+    page = _page(env, [])
+    assert "No calls recorded yet" in page and 'role="img"' not in page and "<table" not in page
 
 
-def test_report_top_ten_and_filter_use_profile_data(env):
-    rows = [observation(model=f'p/{i:02d}', ts=j) for i in range(10) for j in range(5)]
-    rows += [observation(model='p/11',ts=i) for i in range(3)]
-    rows.append(observation(model='p/11',read=0,ts=4))
-    env.plugin._load_observations = lambda: rows
-    out = env.plugin._cmd_show()
-    assert '50 measured pauses' in out and '... 1 more' in out and 'p/11' not in out
-    filtered = env.plugin._cmd_show('p/11')
-    assert '1/4' in filtered and 'p/00' not in filtered
-    assert 'p/11' in env.plugin._cmd_show('all')
+def test_page_works_offline_with_one_inline_script(env):
+    page = _page(env, _warmup() + [_loss("p/m", _at(0, 10), 1000)])
+    for banned in ("<script src", "http://", "https://", "<link", "@import", "fetch("):
+        assert banned not in page
+    assert page.count("<script>") == 1 and "localStorage" in page
+    assert "prefers-color-scheme" in page and page.startswith("<!doctype html>")
+    assert "Nothing in this page leaves your machine" in page
+    assert "check them before you share the page" in page
 
 
-def test_report_uses_positive_evidence_older_than_twenty_thousand_rows(env):
-    rows = [observation(ts=i) for i in range(3)]
-    rows.extend(observation(model='other/model', ts=i+3) for i in range(20001))
-    rows.append(observation(read=0,ts=30000))
-    env.plugin._load_observations = lambda: rows
-    out = env.plugin._cmd_show('all')
-    assert '20,005 measured pauses' in out and '1/4' in out
+def test_page_times_are_local_with_the_zone_name(env, monkeypatch):
+    was = os.environ.get("TZ")
+    monkeypatch.setenv("TZ", "Europe/Paris")
+    time.tzset()
+    try:
+        stamp = _at(0, 10)
+        assert env.plugin._when(stamp) == datetime.fromtimestamp(stamp).strftime("%b %d %H:%M")
+        page = _page(env, _warmup() + [_loss("p/m", stamp, 1000)])
+        assert f"Times in {datetime.now().astimezone().tzname()}" in page
+    finally:
+        if was is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = was
+        time.tzset()
 
 
-def test_reset_clears_observations_and_sessions(env):
-    p = env.plugin
-    append_observation(p, observation())
-    put_session(p, "s", {"last_api_ts": 1})
-    assert "cleared" in p._cmd_show("reset")
-    assert not p._load_observations() and p._get_session("s") == {}
+def test_cards_give_the_summary_of_the_last_seven_days(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))  # $2 per million tokens rebilled
+    rows = _warmup(day=-15)
+    rows.append(_loss("p/m", _at(-8, 11), 1_000_000))  # the 7 days before: $2
+    rows += [_loss("p/m", _at(0, 10), 2_000_000), _loss("p/m", _at(0, 11), 1_000_000)]  # $6
+    env.plugin._record_usage("p/m", 10_000_000, _at(0, 9))  # 20M sent in the last 7 days
+    env.plugin._record_usage("p/m", 10_000_000, _at(0, 12))
+    env.plugin._record_usage("p/m", 4_000_000, _at(-8, 9))  # 4M sent the 7 days before
+    page = _page(env, rows)
+    assert '<span>Lost, last 7 days</span><b class="api">$6.00</b>' in page
+    assert '<b class="paid">$6.00</b>' in page and '<b class="tok">3.0M</b>' in page
+    assert "+200% vs the 7 days before" in page
+    assert "<b>15.00%</b>" in page and "-40% vs the 7 days before" in page
+    assert "<b>2</b><span>of 2 Hermes calls</span>" in page
+    # the losses themselves are in the charts and the table, under the same figure
+    assert page.count("$6.00") >= 4
 
 
-def test_command_keeps_blank_lines_for_tui_pager(env):
-    env.plugin._load_observations = lambda: [observation(ts=i) for i in range(3)]
-    out = env.plugin._cmd_entry("")
-    assert "\n \n" in out and "\n\n" not in out
-    assert out.replace("\n \n", "\n\n") == env.plugin._cmd_show("")
-
-
-def test_no_usable_observations_says_why(env):
-    env.plugin._load_observations = lambda: [observation(gap=30)]
-    out = env.plugin._cmd_show('all')
-    assert 'nothing counted yet' in out
-
-
-def test_header_shows_both_settings_and_hides_the_block_in_log_mode(env):
-    env.settings.update(mode='on', block_model_change=False)
-    assert env.plugin._cmd_show().splitlines()[0].startswith('cacheguard  ·  mode on  ·  block_model_change off  ·  ')
-    env.settings.update(mode='log')
-    assert env.plugin._cmd_show().splitlines()[0].startswith('cacheguard  ·  mode log  ·  ') and 'block_model_change' not in env.plugin._cmd_show().splitlines()[0]
-
-
-def test_header_counts_calls_recorded_and_in_table(env):
-    rows = [observation(ts=i, gap=400) for i in range(4)]
-    rows.append(observation(ts=9, gap=30))  # under one minute: recorded, not in the table
-    env.plugin._load_observations = lambda: rows
-    header = env.plugin._cmd_show().splitlines()[0]
-    assert header.endswith('4 measured pauses')
-
-
-def test_header_without_table_says_only_calls_recorded(env):
-    env.plugin._MIN_TABLE_CALLS = 5  # this module lowers it; restore the real threshold
-    env.plugin._load_observations = lambda: [observation(ts=i, gap=400) for i in range(3)]
-    out = env.plugin._cmd_show()
-    assert out.splitlines()[0].endswith('3 measured pauses') and 'calls recorded' not in out
-
-
-def test_summary_has_no_setup_hint_and_no_old_settings_line(env):
-    lines = env.plugin._cmd_show().splitlines()
-    assert lines[1] == 'help: /cacheguard help'
-    assert not any(word in line for line in lines for word in ('setup', 'pause_m', 'size_k', 'tiny_block', 'journal_rows'))
-
-
-def test_rebilled_count_is_capped_by_what_was_sent(env):
-    rows = [observation(prompt=95000, read=1, expected=100000)]
-    verdict = env.plugin.evaluate_observations(rows)[0]
-    assert verdict['evaluable'] and verdict['cold']
-    assert verdict['miss_delta'] <= 94999
-    assert env.plugin._lost_tokens(verdict) == ("pause", verdict['miss_delta'])
-
-
-def _journal_path(env):
-    return env.plugin._obs_path()
-
-
-def test_damaged_last_line_only_loses_itself(env):
-    good = [observation(ts=i) for i in range(3)]
-    for row in good:
-        append_observation(env.plugin, row)
-    cut = '{"ts": 9, "model": "p/é'.encode()[:-1]  # ends inside a multi-byte character
-    with open(_journal_path(env), "ab") as fh:
-        fh.write(cut)
-    append_observation(env.plugin, observation(ts=10))
-    rows = env.plugin._load_observations()
-    assert [r["ts"] for r in rows] == [0, 1, 2, 10]
-    assert "invalid observation rows skipped" in env.plugin._H["data_errors"]
-
-
-def test_trim_survives_invalid_utf8_line(env):
-    path = _journal_path(env)
-    with open(path, "wb") as fh:
-        for i in range(1200):
-            fh.write(json.dumps({"ts": float(i), "n": i}).encode() + b"\n")
-            if i == 5:
-                fh.write(b'{"x": "\xc3\n')
-    with env.plugin._storage_lock():
-        env.plugin._trim_observations(1000)
-    lines = path.read_bytes().split(b"\n")[:-1]
-    assert len(lines) == 1000 and json.loads(lines[-1])["n"] == 1199
-
-
-# ---- suggested pause column -------------------------------------------------
-def _warmup():
-    return [observation(gap=0, ts=i) for i in range(3)]  # earlier reads, so a zero read is a loss
-
-
-def _gap_rows(spec, model="p/m"):
-    """spec: [(gap, lost)] -> rows after a short warm-up."""
+def test_the_three_costliest_causes_come_first(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
     rows = _warmup()
-    rows += [observation(model=model, gap=gap, read=0 if lost else 100, ts=10 + i)
-             for i, (gap, lost) in enumerate(spec)]
-    return rows
+    rows += [_loss("p/m", _at(0, 10), 500_000),  # $1, not in the top 3
+             _loss("p/m", _at(0, 11), 2_000_000, cause="rewrite", part="reasoning"),  # $4
+             _loss("p/m", _at(0, 12), 1_500_000, cause="rewrite", part="system"),  # $3
+             _loss("p/m", _at(0, 13), 1_000_000, cause="rewrite", part="tools")]  # $2
+    fixes = _page(env, rows).split("<h2>What cost you most")[1].split("<h2>")[0]
+    order = [fixes.index(name) for name in ("reasoning changed", "system changed", "tools changed")]
+    assert order == sorted(order) and "pause" not in fixes
+    assert "reasoning changed" in fixes and "$4.00" in fixes
+    assert "1 time," in fixes and "1 times," not in fixes  # each cause has one call
 
 
-def test_loss_blocks_are_monotone_and_merge_a_violating_pair(env):
-    blocks = env.plugin._loss_blocks([(100, True), (200, False), (300, False), (400, True)])
-    assert [(b[0], b[1], b[3]) for b in blocks] == [(100, 300, 3), (400, 400, 1)]
-    assert blocks[0][2] == pytest.approx(1 / 3) and blocks[1][2] == 1.0
-    shares = [b[2] for b in env.plugin._loss_blocks(
-        [(g, (g * 7) % 3 == 0) for g in range(60, 1000, 13)])]
-    assert shares == sorted(shares)
-    assert env.plugin._loss_blocks([]) == []
+def test_a_one_day_journal_has_no_daily_or_weekly_chart_and_says_since(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = [observation(ts=_at(0, 1 + i), gap=0) for i in range(3)]
+    rows += [_loss("p/m", _at(0, 10), 1_000_000), _loss("p/m", _at(0, 11), 2_000_000)]
+    page = _page(env, rows)
+    assert f"Lost, since {_day(_today())}" in page
+    assert f"<h2>Every call, since {_day(_today())}</h2>" in page
+    assert f"What cost you most, since {_day(_today())}" in page
+    assert "Every day, by model" not in page and "Week by week" not in page
+    assert "last 7 days" not in page and "last 30 days" not in page
 
 
-def test_loss_blocks_without_violation_stay_apart(env):
-    blocks = env.plugin._loss_blocks([(100, False), (200, False), (300, True)])
-    assert [(b[0], b[1], b[2]) for b in blocks] == [(100, 100, 0.0), (200, 200, 0.0), (300, 300, 1.0)]
+def test_old_rows_stay_out_of_the_page(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = _warmup(day=-45)
+    rows.append(_loss("p/old", _at(-40, 11), 9_000_000))
+    rows += _warmup(day=-3) + [_loss("p/m", _at(0, 10), 1_000_000)]
+    page = _page(env, rows)
+    assert "p/old" not in page and "$18.00" not in page
+    assert "$2.00" in page
 
 
-def test_short_pause_text(env):
-    f = env.plugin._short_pause
-    assert [f(s) for s in (300, 960, 3600, 4800, 3660, 7200)] == ["5m", "16m", "1h", "1h20", "1h01", "2h"]
+def test_page_escapes_model_names_and_titles(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    con = env.db()
+    con.execute("create table if not exists sessions (id text, title text)")
+    con.execute("insert into sessions values (?, ?)", ("local-<b>x</b>", "<b>chat</b>"))
+    con.commit()
+    con.close()
+    rows = _warmup(model="p/<b>x</b>") + [_loss("p/<b>x</b>", _at(0, 10), 1000, session="local-<b>x</b>")]
+    page = _page(env, rows)
+    assert "<b>x</b>" not in page and "&lt;b&gt;x&lt;/b&gt;" in page
+    assert "<b>chat</b>" not in page and "&lt;b&gt;chat&lt;/b&gt;" in page
 
 
-def test_suggested_pause_all_kept_is_the_longest_pause_with_plus(env):
-    pts = [(300.0 + 60 * i, False) for i in range(25)]
-    assert env.plugin._suggested_pause(pts) == "25m+"  # the 5th longest pause: 5 calls reach it
+# ---- the Simple view --------------------------------------------------------
+def _simple(page):
+    """The Simple view's part of the page."""
+    return page.split('<div class="simple">')[1].split('<div class="detailed">')[0]
 
 
-def test_suggested_pause_needs_five_calls_at_or_past_it(env):
-    pts = [(60.0 + i, False) for i in range(19)] + [(3 * 3600.0, False)]
-    assert env.plugin._suggested_pause(pts) == "1m+"  # one call at 3 h is not enough
+def _loss_rows(page, key="7d"):
+    """The first column of the Simple table of one window: the models in the order shown."""
+    table = _simple(page).split(f'class="per-{key}"')[1].split('<table class="losses">')[1].split("</table>")[0]
+    return re.findall(r'<td class="m">([^<]+)</td>', table)
 
 
-def test_suggested_pause_has_no_plus_when_a_later_block_exceeds(env):
-    pts = [(300.0 + 10 * i, False) for i in range(30)] + [(1000.0 + i, True) for i in range(10)]
-    assert env.plugin._suggested_pause(pts) == "9m"
+def test_the_page_opens_on_the_simple_view_under_a_bar(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    page = _page(env, _warmup(day=-15) + [_loss("p/m", _at(0, 10), 1_000_000)])
+    assert "<title>cacheguard report</title>" in page
+    assert '<div class="name">cacheguard<span>report</span></div>' in page
+    assert "Prompt cache losses · " in page
+    assert "<h1" not in page and "Prompt cache report" not in page
+    assert '<div class="switch"><div class="bar">' in page and page.count('class="switch"') == 1
+    for name in ("View", "Last", "Show"):
+        assert f"<em>{name}</em>" in page
+    assert '<input type="radio" class="view" name="view" id="v-simple" checked>' in page
+    assert '<input type="radio" class="period" name="period" id="p-24h" checked>' in page
+    for key in ("24h", "3d", "7d"):
+        assert _simple(page).count(f'class="per-{key}"') == 1
 
 
-def test_suggested_pause_stops_before_the_losses(env):
-    pts = [(300.0 + 10 * i, False) for i in range(30)] + [(1000.0 + i, True) for i in range(10)]
-    assert env.plugin._suggested_pause(pts) == "9m"  # last kept pause 590 s
+def test_the_simple_view_adds_up_the_three_rolling_windows(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = _warmup(day=-15) + [_loss("p/m", _at(0, 10), 1_000_000),  # $2 today
+                               _loss("p/m", _at(-2, 10), 1_000_000)]  # $2, two days ago
+    simple = _simple(_page(env, rows))
+    for words in ("Lost in the last 24 hours", "Lost in the last 3 days", "Lost in the last 7 days"):
+        assert words in simple
+    assert '<p class="big"><span class="api">$2.00</span>' in simple.split('class="per-24h"')[1].split("<ul")[0]
+    assert '<p class="big"><span class="api">$4.00</span>' in simple.split('class="per-3d"')[1].split("<ul")[0]
+    assert '<p class="big"><span class="api">$4.00</span>' in simple.split('class="per-7d"')[1].split("<ul")[0]
 
 
-def test_suggested_pause_none_for_early_losses(env):
-    pts = [(100.0 + i, True) for i in range(5)] + [(200.0 + i, False) for i in range(20)]
-    assert env.plugin._suggested_pause(pts) == "none"
+def test_a_young_journal_shows_no_comparison_in_either_view(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = [observation(ts=_at(0, 1 + i), gap=0) for i in range(3)] + [_loss("p/m", _at(0, 10), 1_000_000)]
+    page = _page(env, rows)
+    assert "before:" not in page and "vs the 7 days before" not in page
+    assert "Lost since " in _simple(page) and "No message lost the cache" not in _simple(page)
 
 
-def test_suggested_pause_needs_twenty_calls(env):
-    assert env.plugin._suggested_pause([(300.0 + i, False) for i in range(19)]) == "—"
-    assert env.plugin._suggested_pause([(300.0 + i, False) for i in range(20)]) == "5m+"
+def test_an_eight_day_journal_compares_what_it_covers_only(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    page = _page(env, _warmup(day=-8) + [_loss("p/m", _at(0, 10), 1_000_000)])
+    simple = _simple(page)
+    assert "the 24 hours before:" in simple and "the 3 days before:" in simple
+    assert "the 7 days before" not in simple  # 8 days is not 14: the window before is not covered
+    assert "vs the 7 days before" not in page  # neither do the Detailed cards
 
 
-def test_cacheguard_table_has_the_ttl_column(env):
-    spec = [(300 + 20 * i, False) for i in range(30)] + [(3000 + i, True) for i in range(10)]
-    rows = _gap_rows(spec) + _gap_rows([(400, False)] * 3, model="p/few")[3:]
-    env.plugin._load_observations = lambda: rows
-    out = env.plugin._cmd_show("all")
-    table = [ln for ln in out.splitlines() if ln.startswith(("model", "p/m", "p/few"))]
-    assert table[0].rstrip().endswith("TTL 10%") and "suggested" not in table[0]
-    by_model = {ln.split()[0]: ln.split()[-1] for ln in table[1:]}
-    assert by_model == {"p/m": "14m", "p/few": "—"}
-    assert len({len(ln) for ln in table}) == 1  # same right-justified width
+def test_a_fortnight_of_journal_shows_the_7_day_comparison(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = _warmup(day=-15) + [_loss("p/m", _at(-8, 10), 1_000_000), _loss("p/m", _at(0, 10), 2_000_000)]
+    page = _page(env, rows)
+    assert "the 7 days before: $2.00" in _simple(page)
+    assert "vs the 7 days before" in page  # the Detailed cards
 
 
-def test_suggested_failure_leaves_the_cell_out(env):
-    def boom(points):
-        raise RuntimeError("x")
-    env.plugin._loss_blocks = boom
-    rows = _gap_rows([(300 + 20 * i, False) for i in range(25)])
-    env.plugin._load_observations = lambda: rows
-    out = env.plugin._cmd_show("all")
-    line = next(ln for ln in out.splitlines() if ln.startswith("p/m"))
-    assert line.split()[-1] == "—" and "0/22" in line
+def test_an_earlier_amount_under_the_floor_shows_no_percentage(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))  # $2 per million tokens
+    rows = _warmup(day=-15) + [_loss("p/m", _at(-8, 10), 20_000),  # $0.04: under $0.10
+                               _loss("p/m", _at(0, 10), 1_000_000)]
+    simple = _simple(_page(env, rows))
+    assert "the 7 days before: $0.04</span>" in simple  # the amount, no percentage after it
+    assert "$0.04 (<span" not in simple
 
 
-# ---- tokens rebilled per cause ----------------------------------------------
-def _recent(**kwargs):
-    import time
-    return observation(ts=time.time() - 3600, **kwargs)
+def test_three_causes_then_the_rest_fold(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = _warmup(day=-15)
+    for i, part in enumerate(("reasoning", "system", "tools", "messages", "context")):
+        rows.append(_loss("p/m", _at(0, 10 + i), 500_000 - i * 50_000, cause="rewrite", part=part))
+    week = _simple(_page(env, rows)).split('class="per-7d"')[1]
+    assert week.count('class="advice"') == 5  # one for every cause, folded or not
+    assert '<details><summary>2 more causes</summary>' in week
+    top = week.split("</ul>")[0]
+    for name in ("reasoning changed", "system changed", "tools changed"):
+        assert name in top
+    assert "messages changed" not in top and "context changed" not in top
 
 
-def _cause_lines(out):
-    lines = out.splitlines()
-    start = lines.index("Tokens rebilled, last 30 days")
-    end = lines.index("Cache lost after a pause, by pause length (all recorded calls)")
-    return [line for line in lines[start:end] if line and line != "```"]
+def test_the_loss_table_is_capped_at_fifteen_costliest_first(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = []
+    for n in range(17):
+        rows += _warmup(f"p/m{n}", day=-2) + [_loss(f"p/m{n}", _at(0, 10) + n, (n + 1) * 10_000)]
+    page = _page(env, rows)
+    models = _loss_rows(page)
+    assert len(models) == 15 and models[0] == "m16" and models[-1] == "m2"
+    assert "and 2 more losses not listed here." in page
 
 
-def test_cause_section_splits_rewrite_and_sums_tokens(env):
-    rows = [
-        _recent(model="p/a", gap=3600, prompt=100000, read=10000, expected=100000),  # pause: 90k lost
-        _recent(model="p/b", gap=600, prompt=50000, read=5000, expected=50000),  # pause (pause_m): 45k lost
-        _recent(prompt=100000, read=99000, expected=100000),  # pause, cache kept: not counted
-        _recent(cause="rewrite", prompt=80000, read=10000, expected=80000),  # same size: context changed
-        _recent(cause="rewrite", prompt=40000, read=2000, expected=100000),  # shrank: compaction
-        _recent(cause="rewrite", prompt=80000, read=79000, expected=80000),  # cache kept: not counted
-        _recent(model="p/c", cause="model_switch", prompt=30000, read=0, expected=None),
-        _recent(cause="usage_missing", prompt=None, read=None, expected=None),
-    ]
-    rows[-1]["cache_write_tokens"] = None
-    env.plugin._load_observations = lambda: rows
-    lines = _cause_lines(env.plugin._cmd_show("all"))
-    by_cause = {line[:17].strip(): line[17:].split() for line in lines[2:]}
-    assert lines[1].split() == ["cause", "count", "tokens", "largest"]
-    assert by_cause == {
-        "pause": ["2", "135k", "90k", "p/a"],
-        "context changed": ["1", "70k", "70k", "p/m"],
-        "tools changed": ["0", "0", "—"],
-        "system changed": ["0", "0", "—"],
-        "reasoning changed": ["0", "0", "—"],
-        "messages changed": ["0", "0", "—"],
-        "Hermes compacted": ["1", "38k", "38k", "p/m"],
-        "model changed": ["1", "30k", "30k", "p/c"],
-        "total": ["5", "273k"],
-    }
+def test_a_loss_with_no_known_price_comes_last_in_the_table(env, monkeypatch):
+    def fake(provider, model):
+        return None if model == "free" else (Decimal("2"), Decimal("0"), None)
+    monkeypatch.setattr(env.plugin, "_list_prices", fake)
+    rows = _warmup("p/m", day=-2) + _warmup("p/free", day=-2)
+    rows += [_loss("p/m", _at(0, 10), 3_000_000), _loss("p/free", _at(0, 11), 9_000_000)]
+    assert _loss_rows(_page(env, rows)) == ["m", "free"]
 
 
-def test_cause_section_keeps_the_last_30_days_and_the_model_filter(env):
-    import time
-    old = observation(ts=time.time() - 31 * 86400, prompt=100000, read=1000, expected=100000)
-    rows = [old, _recent(model="p/a", prompt=50000, read=0, expected=50000, cause="rewrite"),
-            _recent(model="q/b", prompt=20000, read=0, expected=20000, cause="rewrite")]
-    env.plugin._load_observations = lambda: rows
-    by_cause = {ln[:17].strip(): ln[17:].split() for ln in _cause_lines(env.plugin._cmd_show("p/"))[2:]}
-    assert by_cause["pause"] == ["0", "0", "—"]
-    assert by_cause["context changed"] == ["1", "50k", "50k", "p/a"]
+def test_the_simple_table_shows_the_day_when_it_is_not_today(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = _warmup(day=-3) + [_loss("p/m", _at(-2, 9), 1_000_000), _loss("p/m", _at(0, 10), 100_000)]
+    week = _simple(_page(env, rows)).split('class="per-7d"')[1]
+    table = week.split('<table class="losses">')[1]
+    assert f'<td class="t">{_day(_today() - timedelta(days=2))}, 09:00</td>' in table
+    assert '<td class="t">10:00</td>' in table
 
 
-def test_cause_section_files_a_change_after_a_long_pause_under_its_cause(env):
-    rows = [_recent(cause="model_switch", gap=4 * 3600, prompt=60000, read=0, expected=None),
-            _recent(cause="rewrite", gap=599, prompt=50000, read=0, expected=50000)]
-    env.plugin._load_observations = lambda: rows
-    by_cause = {ln[:17].strip(): ln[17:].split() for ln in _cause_lines(env.plugin._cmd_show())[2:]}
-    assert by_cause["pause"] == ["0", "0", "—"]
-    assert by_cause["context changed"] == ["1", "50k", "50k", "p/m"]
-    assert by_cause["model changed"] == ["1", "60k", "60k", "p/m"]
+def test_the_script_remembers_the_view_and_the_period(env):
+    page = _page(env, [])
+    assert "input.view,input.period{display:none}" in page
+    for name in ("'view'", "'period'"):
+        assert name in page
+    assert '#v-simple:checked~.page .detailed' in page
 
 
-def test_cause_section_small_shrink_is_context_changed_not_compaction(env):
-    rows = [_recent(cause="rewrite", prompt=90000, read=0, expected=100000),  # 10% smaller
-            _recent(cause="rewrite", prompt=60000, read=0, expected=100000)]  # 40% smaller
-    env.plugin._load_observations = lambda: rows
-    by_cause = {ln[:17].strip(): ln[17:].split() for ln in _cause_lines(env.plugin._cmd_show())[2:]}
-    assert by_cause["context changed"][:2] == ["1", "90k"]
-    assert by_cause["Hermes compacted"][:2] == ["1", "60k"]
+# ---- prices -----------------------------------------------------------------
+def test_price_shown_for_a_priced_model(env, monkeypatch):
+    seen = []
+    _price(env, monkeypatch, (Decimal("3"), Decimal("0.3"), Decimal("3.75")), seen)
+    page = _page(env, _warmup("p/vendor/x") + [_loss("p/vendor/x", _at(0, 10), 200)])
+    assert seen == [("p", "vendor/x")]  # looked up once for the whole page
+    assert "&lt; $0.01" in page and "Dollars: today's list prices, an estimate" in page
 
 
-def test_cause_section_files_a_row_with_a_part_under_that_part(env):
-    rows = [_recent(cause="rewrite", prompt=size, read=0, expected=200000, gap=20) | {"part": part}  # a big shrink
-            for size, part in [(11000, "tools"), (12000, "system"), (13000, "messages"), (14000, "compaction"),
-                               (15000, "reasoning")]]
-    env.plugin._load_observations = lambda: rows
-    lines = _cause_lines(env.plugin._cmd_show("all"))
-    assert [(line[:17].strip(), line[17:].split()[:2]) for line in lines[2:]] == [
-        ("pause", ["0", "0"]), ("tools changed", ["1", "11k"]), ("system changed", ["1", "12k"]),
-        ("reasoning changed", ["1", "15k"]), ("messages changed", ["1", "13k"]), ("Hermes compacted", ["1", "14k"]),
-        ("model changed", ["0", "0"]), ("total", ["5", "65k"])]  # no "context changed" nor "unexplained" line
+def test_a_cache_write_uses_the_write_rate(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("1000000"), Decimal("0"), Decimal("2000000")))
+    row = _loss("p/m", _at(0, 10), 100, cache_write_tokens=5)
+    assert '<b class="api">$200.00</b>' in _page(env, _warmup() + [row])  # 100 tokens x $2/M (write rate)
+    assert '<b class="api">$100.00</b>' in _page(env, _warmup() + [_loss("p/m", _at(0, 10), 100)])
 
 
-def test_cause_section_files_a_context_change_after_a_long_pause_as_context_changed(env):
-    env.plugin._load_observations = lambda: [
-        _recent(cause="rewrite", gap=3600, prompt=50000, read=0, expected=50000) | {"part": "tools"},
-        _recent(cause="rewrite", gap=3600, prompt=60000, read=0, expected=60000)]
-    by_cause = {ln[:17].strip(): ln[17:].split() for ln in _cause_lines(env.plugin._cmd_show())[2:]}
-    assert by_cause["pause"][0] == "0" and by_cause["tools changed"][0] == "1" and by_cause["context changed"][0] == "1"
+def test_included_route_and_unknown_model_show_tokens_only(env, monkeypatch):
+    for prices in (None, (None, None, None), (Decimal("3"), None, None)):
+        _price(env, monkeypatch, prices)
+        page = _page(env, _warmup() + [_loss("p/m", _at(0, 10), 2_000_000)])
+        assert "$" not in page and "2.0M" in page and "<table" in page
 
 
-def test_cause_section_comes_before_the_pause_table(env):
-    env.plugin._load_observations = lambda: [_recent(cause="rewrite", prompt=50000, read=0, expected=50000)]
-    out = env.plugin._cmd_show("all")
-    assert out.index("Tokens rebilled, last 30 days") < out.index("Cache lost after a pause, by pause length (all recorded calls)")
+def test_a_pricing_error_still_writes_the_page(env, monkeypatch):
+    def boom(provider, model):
+        raise RuntimeError("no network")
+    monkeypatch.setattr(env.plugin, "_list_prices", boom)
+    env.plugin._load_observations = lambda: _warmup() + [_loss("p/m", _at(0, 10), 1000)]
+    assert env.plugin._cmd_show("report").startswith("cacheguard: report written to ")
+    assert "$" not in (env.home / "cacheguard" / "report.html").read_text(encoding="utf-8")
 
 
-def test_cause_section_files_a_loss_after_a_short_pause_as_unexplained(env):
-    rows = [_recent(gap=20, prompt=50000, read=1000, expected=50000),
-            _recent(gap=59, prompt=60000, read=1000, expected=60000),  # under 60 s
-            _recent(gap=300, prompt=40000, read=1000, expected=40000),  # 5 minutes: a pause
-            _recent(gap=20, prompt=40000, read=39000, expected=40000)]  # kept: not counted
-    env.plugin._load_observations = lambda: rows
-    lines = _cause_lines(env.plugin._cmd_show("all"))
-    names = [line[:17].strip() for line in lines[2:]]
-    assert names[-3:] == ["unexplained", "model changed", "total"]
-    by_cause = {line[:17].strip(): line[17:].split()[:2] for line in lines[2:]}
-    assert by_cause["unexplained"] == ["2", "108k"] and by_cause["pause"] == ["1", "39k"]
+def test_an_unhealthy_pricing_api_shows_tokens_only(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    env.plugin._H["checks"]["pricing_api"] = (False, "missing")
+    assert "$" not in _page(env, _warmup() + [_loss("p/m", _at(0, 10), 1000)])
 
 
-def test_cause_section_is_left_out_without_a_recent_loss(env):
-    env.plugin._load_observations = lambda: [_recent(), observation(prompt=100, read=0, cause="rewrite")]
-    assert "Tokens rebilled" not in env.plugin._cmd_show("all")
+# ---- the units: paid, API price, tokens -------------------------------------
+def _lost_card(page, unit):
+    """The figure of the "Lost, last 7 days" card in one unit."""
+    card = page.split("<span>Lost, last 7 days</span>")[1].split("</div>")[0]
+    return re.findall(rf'<b class="{unit}">([^<]+)</b>', card)[0]
 
 
-def test_an_old_journal_gives_the_same_totals_with_causes_named(env):
-    # Rows an older version wrote (with identifiers, changes after a long pause that it filed as `pause`).
-    # The totals do not move; the counts move from `pause` to the named cause.
-    old = {"session_id": "x", "api_request_id": "r", "task_id": "x"}
-    rows = [*_warmup(),  # earlier reads, so a zero read is judged
-            _recent(cause="rewrite", gap=3 * 3600, prompt=50000, read=0, expected=50000) | old,
-            _recent(cause="model_switch", gap=3 * 3600, prompt=60000, read=0, expected=None) | old,
-            _recent(gap=3 * 3600, prompt=40000, read=0, expected=40000) | {"cause": None}]
-    env.plugin._load_observations = lambda: rows
-    by_cause = {ln[:17].strip(): ln[17:].split() for ln in _cause_lines(env.plugin._cmd_show("all"))[2:]}
-    assert by_cause["total"][:2] == ["3", "150k"]
-    assert by_cause["pause"][:2] == ["1", "40k"]
-    assert by_cause["context changed"][:2] == ["1", "50k"] and by_cause["model changed"][:2] == ["1", "60k"]
+def _dollars(text):
+    return float(text.strip("$"))
+
+
+def test_the_paid_total_plus_the_subscriptions_api_value_is_the_api_total(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))  # $2 per million tokens
+    rows = _warmup("p/m", day=-20) + _warmup("anthropic/claude-x", day=-20)
+    rows += [_loss("p/m", _at(0, 10), 2_000_000),  # $4, money paid
+             _loss("anthropic/claude-x", _at(0, 11), 1_000_000)]  # $2 at API price: a subscription
+    page = _page(env, rows)
+    api, paid = _lost_card(page, "api"), _lost_card(page, "paid")
+    assert (api, paid, _lost_card(page, "tok")) == ("$6.00", "$4.00", "3.0M")
+    assert _dollars(api) == _dollars(paid) + 2.0  # the subscription's API value, never money paid
+    # one switch for the whole page, CSS only, on API price by default
+    assert '<input type="radio" class="mode" name="unit" id="m-api" checked>' in page
+    for label in ("$ at API price, subscriptions included", "$ paid only", "Tokens"):
+        assert f">{label}</label>" in page
+    assert page.count('type="radio" class="mode"') == 3
+    # a row that is zero in the unit shown is hidden in that unit
+    assert 'class="z-paid"' in page
+
+
+def test_an_anthropic_row_is_never_in_the_paid_total(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = _warmup("anthropic/claude-x") + [_loss("anthropic/claude-x", _at(0, 10), 1_000_000)]
+    page = _page(env, rows)
+    assert _lost_card(page, "api") == "$2.00" and _lost_card(page, "paid") == "$0"
+    tables = page.split("Costliest losses, last 7 days")[1]
+    api_table = tables.split("</table>")[0]
+    assert 'claude-x</td>' in api_table and "subscription</span>" in api_table
+    assert "claude-x" not in tables.split('<div class="paid">')[1].split("</div>")[0]
+    assert "Anthropic account is a subscription" in page  # the page says its assumption
+
+
+def test_a_model_with_no_known_price_counts_in_tokens_only(env, monkeypatch):
+    def fake(provider, model):
+        return (Decimal("2"), Decimal("0"), None) if model == "m" else None
+    monkeypatch.setattr(env.plugin, "_list_prices", fake)
+    rows = _warmup("p/m") + _warmup("p/noprice")
+    rows += [_loss("p/m", _at(0, 10), 1_000_000), _loss("p/noprice", _at(0, 11), 3_000_000)]
+    page = _page(env, rows)
+    assert _lost_card(page, "api") == "$2.00" and _lost_card(page, "tok") == "4.0M"
+    assert "1 loss on models with no known price: tokens only." in page
+    tables = page.split("Costliest losses, last 7 days")[1]
+    assert "noprice" not in tables.split("</table>")[0]  # no price: left out of the dollar table
+    assert "3.0M</td></tr>" in tables.split('<div class="tok">')[1]
+
+
+# ---- chats, charts, tables --------------------------------------------------
+def test_costliest_losses_show_the_chat_title_and_short_id(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    con = env.db()
+    con.execute("create table if not exists sessions (id text, title text)")
+    con.execute("insert into sessions values (?, ?)", ("local-abcdef123456", "Refactor the parser"))
+    con.commit()
+    con.close()
+    rows = _warmup("anthropic/claude-x") + _warmup("p/m")
+    rows += [_loss("anthropic/claude-x", _at(0, 10), 2_000_000, session="local-abcdef123456"),
+             _loss("p/m", _at(0, 11), 1_000_000)]  # a row from before chats were recorded
+    table = _page(env, rows).split("Costliest losses, last 7 days")[1].split("</table>")[0]
+    assert "Refactor the parser<small>local-abcdef12</small>" in table
+    assert "claude-x" in table and "anthropic/claude-x" not in table
+    assert "—" in table and "untitled" not in table
+
+
+def test_a_missing_state_db_gives_no_titles_and_no_share(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    assert not env.plugin._state_db_path().exists()
+    rows = _warmup() + [_loss("p/m", _at(0, 10), 2_000_000, session="local-abcdef123456")]
+    page = _page(env, rows)
+    assert "no usage counts for these days" in page and "<b>—</b>" in page
+    table = page.split("Costliest losses, last 7 days")[1].split("</table>")[0]
+    assert "—<small>local-abcdef12</small>" in table
+
+
+def test_a_broken_state_db_gives_no_titles_and_no_error(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    env.plugin._state_db_path().write_text("not a database", encoding="utf-8")
+    rows = _warmup() + [_loss("p/m", _at(0, 10), 2_000_000, session="local-abcdef123456")]
+    out = env.plugin._page(rows)
+    assert "Costliest losses" in out and "abcdef12" in out
+
+
+def test_swimlanes_show_a_lane_per_model_from_two_days(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = _warmup("p/a", day=-4) + _warmup("p/b", day=-4)
+    rows += [_loss("p/a", _at(-1, 10), 2_000_000), _loss("p/b", _at(0, 10), 1_000_000)]
+    page = _page(env, rows)
+    assert 'aria-label="Lost per day, by model and cause"' in page
+    assert "Tallest bar:" in page and ">a<" in page and ">b<" in page
+    assert "Every day, by model and cause, " in page
+
+
+def test_swimlanes_switch_between_a_day_and_six_hours(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = _warmup("p/a", day=-4) + [_loss("p/a", _at(-1, 10), 2_000_000), _loss("p/a", _at(0, 10), 1_000_000)]
+    page = _page(env, rows)
+    assert '<div class="steps" data-group="lanes">' in page
+    assert 'data-step="1d">' in page and 'data-step="6h">' in page
+    assert 'class="step" data-group="lanes" data-step="6h" hidden' in page  # one day shows until switched
+    assert f"{_day(_today())} 06h, a: " in page  # the 10:00 loss falls in the 06h-12h slot
+
+
+def test_live_shows_the_last_three_hours_minute_by_minute(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    now = time.time()
+    rows = _warmup("p/m", day=-2) + [_loss("p/m", now - 1800, 1_000_000),
+                                     observation(model="p/m", ts=now - 600, gap=90),
+                                     _loss("p/m", now - 4 * 3600, 5_000_000)]
+    page = _page(env, rows)
+    assert "Live, last 3 hours" in page and 'aria-label="Last 3 hours, minute by minute"' in page
+    live = page.split('data-id="live"')[1].split("</section>")[0]
+    assert "(pause)" in live
+    assert "2 calls recorded, 1 lost the cache" in live  # 4 hours ago is out
+
+
+def test_live_says_so_when_nothing_happened(env):
+    page = _page(env, _warmup(day=-2))
+    live = page.split('data-id="live"')[1].split("</section>")[0]
+    assert "No call recorded in the last 3 hours" in live
+
+
+def test_every_section_can_be_folded(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = _warmup("p/a", day=-4) + [_loss("p/a", _at(-1, 10), 2_000_000), _loss("p/a", _at(0, 10), 1_000_000)]
+    page = _page(env, rows)
+    for name in ("fixes", "live", "calls", "daily", "costliest", "pauses"):
+        assert f'<section data-id="{name}">' in page
+    assert "section.folded" in page
+
+
+def test_week_tables_show_from_two_weeks_with_the_share_row(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = _warmup(day=-25)
+    for day in (-21, -14, -7, 0):
+        rows.append(_loss("p/m", _at(day, 10), 1_000_000))
+        env.plugin._record_usage("p/m", 10_000_000, _at(day, 9))
+    page = _page(env, rows)
+    assert "Week by week, by cause" in page and "Week by week, by model" in page
+    assert "tokens re-sent, % of all sent" in page and "10.00%" in page
+    assert "*</th>" in page  # this week is marked unfinished
+
+
+def test_one_week_of_history_has_no_week_table(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = _warmup(day=-4) + [_loss("p/m", _at(0, 10), 1_000_000)]
+    assert "Week by week" not in _page(env, rows)
+
+
+def test_every_call_hides_kept_calls_until_asked(env, monkeypatch):
+    _price(env, monkeypatch, (Decimal("2"), Decimal("0"), None))
+    rows = _warmup() + [_loss("p/m", _at(0, 10), 1000)]
+    env.plugin._record_usage("p/m", 10_000, _at(0, 9))
+    page = _page(env, rows)
+    assert '<input type="checkbox" class="opt" id="show-kept">' in page
+    assert "circle.kept{display:none}" in page
+    assert '<label class="toggle" for="show-kept">Show the calls that kept the cache</label>' in page
+    assert page.count('class="kept"') == 4  # the warm-up calls, hidden
+    assert '<polyline class="calls"' in page and "Hermes calls per day (right scale)" in page
+    assert "the bigger, the larger the prompt" in page
+
+
+def test_pause_table_is_an_html_table_with_the_plain_sentence(env):
+    rows = [observation(ts=_at(0, 1 + i), gap=400) for i in range(20)]  # enough for a "keep it under" time
+    page = _page(env, rows)
+    assert '<table class="small pauses">' in page and "<th>keep it under</th>" in page
+    assert "Answer within this time and the cache is kept 9 times in 10." in page
+    assert "TTL" not in page and "1-6m" in page
+
+
+def test_pause_table_leaves_out_the_sentence_when_no_time_is_shown(env):
+    rows = [observation(ts=_at(0, 1 + i), gap=400) for i in range(6)]  # keep it under: —
+    page = _page(env, rows)
+    assert '<table class="small pauses">' in page and "<th>keep it under</th>" in page
+    assert "9 times in 10" not in page
+
+
+def test_pause_charts_show_every_busy_model_up_to_ten(env):
+    rows = []
+    for i in range(12):
+        rows += [observation(model=f"p/m{i}", ts=_at(0, 1 + j), gap=400) for j in range(6)]
+    page = _page(env, rows)
+    assert "<details><summary>Pause charts, per model</summary>" in page
+    assert page.count("<h3>") == 10 and page.count("lost after a pause") == 10
+
+
+def test_pause_charts_skip_the_small_models_once_90_percent_is_shown(env):
+    rows = []
+    for i, n in enumerate([40, 30, 25, 6]):  # the first three are 95% of the measured pauses
+        rows += [observation(model=f"p/m{i}", ts=_at(0, 1 + j % 50), gap=400) for j in range(n)]
+    page = _page(env, rows)
+    assert page.count("<h3>") == 3 and "p/m3" not in page.split("Pause charts, per model")[1]
+
+
+def test_no_pause_charts_without_measured_pauses(env):
+    page = _page(env, [observation(ts=_at(0, 1 + i), gap=20) for i in range(6)])
+    assert "cache lost by pause" not in page and "<details>" not in page
+
+
+# ---- the command and the browser --------------------------------------------
+def test_report_command_writes_the_file_and_prints_its_path(env):
+    env.plugin._load_observations = lambda: [observation(ts=_at(0, 1), read=0, cause="rewrite")]
+    out = env.plugin._cmd_show("report")
+    path = env.home / "cacheguard" / "report.html"
+    assert out == f"cacheguard: report written to {path}"
+    assert path.read_text(encoding="utf-8").startswith("<!doctype html>")
+
+
+def test_report_command_never_raises(env):
+    def boom():
+        raise RuntimeError("disk full")
+    env.plugin._load_observations = boom
+    assert env.plugin._cmd_show("report") == "cacheguard: could not write the report (disk full)."
+
+
+def _open_report(env, monkeypatch, platform, environ=None):
+    opened = []
+    monkeypatch.setattr(env.plugin, "_open_page", lambda path: opened.append(path) or True)
+    for key in ("HERMES_DESKTOP", "SSH_CONNECTION"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in (environ or {}).items():
+        monkeypatch.setenv(key, value)
+    env.plugin._load_observations = lambda: []
+    return env.plugin._cmd_show("report", platform=platform), opened
+
+
+def test_report_opens_in_the_browser_on_a_local_desktop_chat(env, monkeypatch):
+    out, opened = _open_report(env, monkeypatch, "local")
+    path = env.home / "cacheguard" / "report.html"
+    assert opened == [path] and out == f"cacheguard: report written to {path} and opened in your browser"
+
+
+@pytest.mark.parametrize("platform, environ", [
+    ("cli", None), ("telegram", None), ("", None),
+    ("local", {"HERMES_DESKTOP": "1"}),  # Desktop's Hermes on another machine
+    ("local", {"SSH_CONNECTION": "1.2.3.4 5 6.7.8.9 22"}),
+])
+def test_report_is_not_opened_elsewhere(env, monkeypatch, platform, environ):
+    out, opened = _open_report(env, monkeypatch, platform, environ)
+    assert opened == [] and out.endswith("report.html")
+
+
+def test_report_says_only_written_when_no_browser_opens(env, monkeypatch):
+    out, _ = _open_report(env, monkeypatch, "local")
+    monkeypatch.setattr(env.plugin, "_open_page", lambda path: False)
+    assert env.plugin._cmd_show("report", platform="local").endswith("report.html")
+
+
+def test_open_page_never_raises(env, monkeypatch):
+    def boom(url):
+        raise RuntimeError("no display")
+    monkeypatch.setattr(env.plugin.webbrowser, "open", boom)
+    assert env.plugin._open_page(env.home / "x.html") is False
+
+
+# ---- usage: how much Hermes was used, against the losses --------------------
+def _local(ts):
+    return datetime.fromtimestamp(ts).date()
+
+
+def _write_state_db(env, messages=(), sessions=()):
+    """A stand-in Hermes state.db: assistant messages by time, and chats with their token counts."""
+    con = env.db()
+    con.execute("create table if not exists sessions (started_at real, input_tokens int, "
+                "cache_read_tokens int, cache_write_tokens int)")
+    con.executemany("insert into messages (role, timestamp) values ('assistant', ?)",
+                    [(ts,) for ts in messages])
+    con.executemany("insert into sessions values (?, ?, ?, ?)", sessions)
+    con.commit()
+    con.close()
+
+
+def test_usage_reads_state_db_for_the_days_before_the_counter(env):
+    now = time.time()
+    old = now - 3 * DAY
+    _write_state_db(env, messages=[old, old + 60], sessions=[(now - DAY, 1000, 2000, 0)])
+    env.plugin._record_usage("p/m1", 500, now)
+    usage = env.plugin._usage(now - 7 * DAY, now + 1)
+    assert usage[_local(now)] == {"calls": 1, "tokens": 500}  # the counter: the calls cacheguard watched
+    assert usage[_local(old)] == {"calls": 2, "tokens": 0}  # state.db: approximate
+    assert usage[_local(now - DAY)] == {"calls": 0, "tokens": 3000}  # input + cache read + cache write
+    # a window that ends before the counter started: only state.db has those days
+    older = env.plugin._usage(now - 4 * DAY, now - 2 * DAY)
+    assert older == {_local(old): {"calls": 2, "tokens": 0}}
+
+
+def test_usage_is_nothing_without_the_counter_and_without_state_db(env):
+    assert not env.plugin._state_db_path().exists()
+    assert env.plugin._usage(time.time() - 7 * DAY, time.time() + 1) == {}
+
+
+def test_usage_keeps_the_counts_it_can_read(env):
+    con = env.db()  # Hermes' messages only: no chats table with token counts
+    con.execute("insert into messages (role, timestamp) values ('assistant', ?)", (time.time() - DAY,))
+    con.commit()
+    con.close()
+    usage = env.plugin._usage(time.time() - 7 * DAY, time.time() + 1)
+    assert usage[_local(time.time() - DAY)] == {"calls": 1, "tokens": 0}
+
+
+def test_a_broken_state_db_gives_no_usage_and_no_error(env):
+    env.plugin._state_db_path().write_text("not a database", encoding="utf-8")
+    assert env.plugin._usage(time.time() - DAY, time.time()) == {}
+
+
+def test_usage_leaves_out_the_days_outside_the_range(env):
+    now = time.time()
+    env.plugin._record_usage("p/m1", 500, now)
+    assert env.plugin._usage(now + DAY, now + 2 * DAY) == {}

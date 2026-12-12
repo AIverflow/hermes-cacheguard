@@ -135,12 +135,13 @@ def _lost_tokens(row: dict[str, Any]) -> tuple[str, int] | None:
     return _CAUSE_NAMES[cause], reloaded
 
 
-def _cause_losses(evaluated: list[dict[str, Any]], model_filter: str, now: float) -> dict[str, dict[str, Any]]:
-    """Per cause, the last 30 days: lost calls, tokens rebilled, the largest loss and its model."""
+def _cause_losses(evaluated: list[dict[str, Any]], model_filter: str, now: float,
+                  window: float = _CAUSE_WINDOW_S) -> dict[str, dict[str, Any]]:
+    """Per cause, the last 30 days (or `window` seconds): lost calls, tokens rebilled, the largest loss and its model."""
     out: dict[str, dict[str, Any]] = {}
     for row in evaluated:
         model, ts = str(row.get("model") or "unknown"), row.get("ts")
-        if not config._finite_number(ts) or ts < now - _CAUSE_WINDOW_S or model_filter not in model.lower():
+        if not config._finite_number(ts) or ts < now - window or model_filter not in model.lower():
             continue
         lost = _lost_tokens(row)
         if lost is None:
@@ -196,19 +197,22 @@ def _record_response(payload: dict[str, Any], response: Any, dispatch_ts: float,
     auxiliary = guard._is_auxiliary(payload)
     if auxiliary:
         return None  # background calls neither count nor move the chat's state
+    # How much Hermes was used that day, per model: the same calls the journal counts, losses read against it.
+    storage._record_usage(attempt["model"], prompt, response_ts)
     prefix = guard._take_prefix(sid, str(payload.get("api_request_id") or ""))
     if prefix is not None:
         attempt["changes"] = prefix[1]
     with storage._storage_lock():
         rec = storage._read_session(sid)
         row = detect_observation({"session": rec}, attempt)
+        if sid:
+            row["session"] = sid  # joins the row to Hermes' state.db; older rows have none
         rows = storage._read_observations() if show and _maybe_lost(row) else []
         if _journaled(row, rec.get("cache_read_tokens")):
             storage._write_observation(row)
             storage._maybe_trim_observations(config._JOURNAL_ROWS)
         updated = dict(rec, last_api_ts=response_ts, model=attempt["model"], api_mode=attempt["api_mode"],
-                       route=guard._route(payload), cache_read_tokens=cached)
-        updated.pop("route_told", None)
+                       cache_read_tokens=cached)
         if prompt is not None:
             updated["prompt_tokens"] = prompt
         if prefix is not None:

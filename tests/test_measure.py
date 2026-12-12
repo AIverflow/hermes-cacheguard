@@ -2,7 +2,7 @@
 import json
 
 import pytest
-from conftest import exact_row
+from conftest import _gap_rows, _journal_row, _warmup, exact_row, observation
 
 
 def test_cache_lost_is_one_rule_for_every_turn(env):
@@ -20,7 +20,7 @@ def test_malformed_new_domain_is_skipped_with_visible_diagnostic(env):
     p._obs_path().write_text(json.dumps(exact_row(api_mode=None, cause=None)) + '\n'
                              + json.dumps(exact_row()) + '\n')
     assert len(p._load_observations()) == 1
-    assert 'invalid observation rows skipped' in p._health_text()
+    assert 'some records were damaged and skipped' in p._health_text()
 
 
 def attempt(**overrides):
@@ -242,3 +242,74 @@ def test_a_loss_with_no_cause_is_pause_or_unexplained(env):
 ])
 def test_maybe_lost_is_a_cheap_look_with_no_size_floor(env, row, expected):
     assert env.plugin._maybe_lost(row) is expected
+
+
+# ---- suggested pause column -------------------------------------------------
+def test_rebilled_count_is_capped_by_what_was_sent(env):
+    rows = [observation(prompt=95000, read=1, expected=100000)]
+    verdict = env.plugin.evaluate_observations(rows)[0]
+    assert verdict['evaluable'] and verdict['cold']
+    assert verdict['miss_delta'] <= 94999
+    assert env.plugin._lost_tokens(verdict) == ("pause", verdict['miss_delta'])
+
+
+def test_loss_blocks_are_monotone_and_merge_a_violating_pair(env):
+    blocks = env.plugin._loss_blocks([(100, True), (200, False), (300, False), (400, True)])
+    assert [(b[0], b[1], b[3]) for b in blocks] == [(100, 300, 3), (400, 400, 1)]
+    assert blocks[0][2] == pytest.approx(1 / 3) and blocks[1][2] == 1.0
+    shares = [b[2] for b in env.plugin._loss_blocks(
+        [(g, (g * 7) % 3 == 0) for g in range(60, 1000, 13)])]
+    assert shares == sorted(shares)
+    assert env.plugin._loss_blocks([]) == []
+
+
+def test_loss_blocks_without_violation_stay_apart(env):
+    blocks = env.plugin._loss_blocks([(100, False), (200, False), (300, True)])
+    assert [(b[0], b[1], b[2]) for b in blocks] == [(100, 100, 0.0), (200, 200, 0.0), (300, 300, 1.0)]
+
+
+def test_short_pause_text(env):
+    f = env.plugin._short_pause
+    assert [f(s) for s in (300, 960, 3600, 4800, 3660, 7200)] == ["5m", "16m", "1h", "1h20", "1h01", "2h"]
+
+
+def test_suggested_pause_all_kept_is_the_longest_pause_with_plus(env):
+    pts = [(300.0 + 60 * i, False) for i in range(25)]
+    assert env.plugin._suggested_pause(pts) == "25m+"  # the 5th longest pause: 5 calls reach it
+
+
+def test_suggested_pause_needs_five_calls_at_or_past_it(env):
+    pts = [(60.0 + i, False) for i in range(19)] + [(3 * 3600.0, False)]
+    assert env.plugin._suggested_pause(pts) == "1m+"  # one call at 3 h is not enough
+
+
+def test_suggested_pause_has_no_plus_when_a_later_block_exceeds(env):
+    pts = [(300.0 + 10 * i, False) for i in range(30)] + [(1000.0 + i, True) for i in range(10)]
+    assert env.plugin._suggested_pause(pts) == "9m"
+
+
+def test_suggested_pause_stops_before_the_losses(env):
+    pts = [(300.0 + 10 * i, False) for i in range(30)] + [(1000.0 + i, True) for i in range(10)]
+    assert env.plugin._suggested_pause(pts) == "9m"  # last kept pause 590 s
+
+
+def test_suggested_pause_none_for_early_losses(env):
+    pts = [(100.0 + i, True) for i in range(5)] + [(200.0 + i, False) for i in range(20)]
+    assert env.plugin._suggested_pause(pts) == "none"
+
+
+def test_suggested_pause_needs_twenty_calls(env):
+    assert env.plugin._suggested_pause([(300.0 + i, False) for i in range(19)]) == "—"
+    assert env.plugin._suggested_pause([(300.0 + i, False) for i in range(20)]) == "5m+"
+
+
+def test_journal_row_holds_the_session_id_and_old_rows_without_it_are_read(env):
+    p = env.plugin
+    ctx = dict(session_id="s-42", platform="cli", provider="p", model="m1", api_mode="chat_completions",
+               api_request_id="s-42:a:api:1", task_id="s-42")
+    p._record_response(ctx, {"usage": {"prompt_tokens": 1000, "cache_read_tokens": 1000}}, 999.0, 1000.0, True)
+    p._record_response(ctx, {"usage": {"prompt_tokens": 1000, "cache_read_tokens": 0}}, 5999.0, 6000.0, True)  # cache lost
+    with p._obs_path().open("a") as fh:  # a row written before the session id was kept
+        fh.write(json.dumps(_journal_row(ts=2.0)) + "\n")
+    rows = p._load_observations()
+    assert [r.get("session") for r in rows] == ["s-42", None]

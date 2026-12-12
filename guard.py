@@ -1,4 +1,4 @@
-"""The middleware: the two blocks, the result line after the reply, history cleaning."""
+"""The middleware: the result line after the reply, history cleaning."""
 
 from __future__ import annotations
 
@@ -7,11 +7,8 @@ import difflib
 import hashlib
 import json
 import logging
-import re
 import time
-from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlsplit
 
 from . import config, confirm, health, measure, storage
 
@@ -19,25 +16,11 @@ _LOG = logging.getLogger(__name__)
 # Per-process memory, mostly by session_id
 _PENDING: dict[str, str] = {}  # session_id -> note to post after that session's next reply
 _PENDING_TURN: dict[str, str] = {}  # session_id -> turn_id the note belongs to (when known)
-_HELD: dict[str, str] = {}  # session_id -> sha256 of the user message the pre_llm_call hook just blocked
-_NOTICES_SEEN: dict[str, set] = {}  # session_id -> one-off notices already posted to that session
-# session_id -> (turn_id, message has an image): a typed message whose first provider call may be stopped
-_TURN: dict[str, tuple[str, bool]] = {}
+# Models already told they report no cache numbers: once per process, however many chats they answer in.
+_NO_USAGE_TOLD: set[str] = set()
 # session_id -> (api_request_id, fingerprint, what changed, drop the compaction mark?) of the call being
 # sent; saved to the session file once the call is answered (see _record_response)
 _PREFIX_PENDING: dict[str, tuple[str, dict[str, Any], dict[str, Any] | None, bool]] = {}
-
-# The start of a message Hermes writes itself (a background command ended, a subagent finished, a /loop,
-# /goal or heartbeat turn, the restart auto-resume): the user did not type it and cannot resend it, so it is
-# never blocked. Our own copy of the texts. After a restart, text the user typed reaches the hook without the note.
-_HERMES_NOTICE = re.compile(
-    r"\s*\[(?:IMPORTANT: (?:Background process |\d+ background processes completed|Watch[- ]pattern)"
-    r"|Background process \S+ heartbeat"
-    r"|ASYNC DELEGATION (?:BATCH COMPLETE|COMPLETE|TASK FAILED)"
-    r"|/loop wakeup #|Continuing toward your standing goal|Heartbeat \u2014 recurring instruction"
-    r"|System note: The previous turn was interrupted by )",
-    re.IGNORECASE,
-)
 
 
 def _is_auxiliary(payload: dict[str, Any]) -> bool:
@@ -54,19 +37,14 @@ def _on_llm_execution(**kwargs: Any) -> Any:
         return next_call()
     auxiliary = _is_auxiliary(kwargs)
     show = True
-    blocked = None
     sid = kwargs.get("session_id")
     if isinstance(sid, str) and not auxiliary and kwargs.get("api_call_count") == 1:
         _start_turn(sid)
     try:
         cfg = config._cfg()
         show = cfg["mode"] == "on"
-        if not auxiliary:
-            blocked = _route_block(kwargs, show and cfg["block_model_change"])
     except Exception:
         pass  # the plugin failed: the message goes out
-    if blocked is not None:
-        return blocked  # not sent: the BLOCKED text stands in for the provider's reply
     return _send(kwargs, next_call, show)
 
 
@@ -74,80 +52,6 @@ def _start_turn(sid: str) -> None:
     """A new turn starts: drop what an earlier turn of this session left behind."""
     _PENDING.pop(sid, None)  # a line left by a turn that had no reply text
     _PENDING_TURN.pop(sid, None)
-
-
-def _route(payload: dict[str, Any]) -> list[str]:
-    """[provider, address, model] of a call. The address tells two `custom` endpoints apart."""
-    address = urlsplit(str(payload.get("base_url") or "")).netloc.rpartition("@")[2].lower()
-    return [str(payload.get("provider") or ""), address, str(payload.get("model") or "")]
-
-
-def _model_names(model: str, provider: str) -> set[str]:
-    """The spellings of a model name: as written and as Hermes rewrites it for the provider. Loose on
-    purpose (no vendor prefix, no case, `.` = `-`): two names taken for one only mean a message is sent."""
-    from hermes_cli.model_normalize import normalize_model_for_provider
-
-    return {name.strip().rsplit("/", 1)[-1].lower().replace(".", "-")
-            for name in (model, normalize_model_for_provider(model.strip(), provider.lower()))}
-
-
-def _hermes_may_pick(*routes: list[str]) -> bool:
-    """True when Hermes may move a chat to or from one of these routes by itself: its provider and model
-    are those of one fallback chain entry or of the voice model. Nothing in the call tells such a move
-    from a user switch. A voice entry with no model counts for the whole provider. Raises when Hermes' config cannot be read."""
-    from hermes_cli.auth import resolve_provider
-    from hermes_cli.config import get_compatible_custom_providers, load_config
-    from hermes_cli.fallback_config import get_fallback_chain
-    from hermes_cli.providers import normalize_provider
-    from hermes_cli.runtime_provider_custom import expand_direct_api_alias
-
-    hermes = load_config()
-    own = {str(p.get(key) or "").lower(): p.get("base_url")
-           for p in get_compatible_custom_providers(hermes) for key in ("name", "provider_key")}
-    voice = (hermes.get("auxiliary") or {}).get("voice_chat") or {}
-    for entry in [*get_fallback_chain(hermes), voice]:
-        written = str(entry.get("provider") or "").lower()
-        name = written.removeprefix("custom:")
-        expanded, url = expand_direct_api_alias(name, entry.get("base_url"))
-        url = url or (own.get(name) if name else None)
-        address = _route({"base_url": url})[1] if url else ""
-        resolved = ""  # the id the agent shows after a fallback taken before it was built (google -> gemini)
-        if name not in ("", "auto"):
-            with contextlib.suppress(Exception):  # a name Hermes' sign-in table does not know
-                resolved = resolve_provider(name)
-        names = set()
-        for known in (name, expanded or "", resolved):
-            known = known and normalize_provider(known)
-            if known and (known != "custom" or not url):
-                names.update((name, known))
-        names.discard("")
-        model = str(entry.get("model") or "").strip()
-        any_model = not model
-        for provider, host, used in routes:
-            provider = provider.lower().removeprefix("custom:")
-            if not ((address and host == address) or provider in names or normalize_provider(provider) in names):
-                continue
-            if any_model or not used or _model_names(model, written) & _model_names(used, provider):
-                return True
-    return False
-
-
-def _same_provider(a: list[str], b: list[str]) -> bool:
-    """Same address, or same provider name (`custom` names no provider: only its address counts)."""
-    return a[1] == b[1] or a[0] == b[0] != "custom"
-
-
-def _fake_reply(kwargs: dict[str, Any], text: str) -> Any:
-    """A provider response with this text and no usage. Raises for an API mode with no known shape."""
-    mode, model, ns = kwargs.get("api_mode"), kwargs.get("model"), SimpleNamespace
-    if mode == "chat_completions":
-        message = ns(role="assistant", content=text, tool_calls=None, refusal=None)
-        return ns(id="cacheguard-blocked", model=model, usage=None,
-                  choices=[ns(index=0, message=message, finish_reason="stop")])
-    if mode == "anthropic_messages":
-        return ns(id="cacheguard-blocked", model=model, usage=None, role="assistant", type="message",
-                  content=[ns(type="text", text=text)], stop_reason="end_turn", stop_sequence=None)
-    raise ValueError(f"no reply shape for {mode}")
 
 
 def _marks_file() -> Any:
@@ -161,44 +65,6 @@ def _marks() -> list[str]:
         return marks if isinstance(marks, list) else []
     except Exception:
         return []
-
-
-def _add_mark(text: str) -> None:
-    with storage._storage_lock():
-        storage._write_json_atomic(_marks_file(), {"hashes": [*_marks(), _text_hash(text)][-500:]})
-
-
-def _route_block(kwargs: dict[str, Any], can_block: bool) -> Any:
-    """The BLOCKED reply when this call would take a chat to another provider, else None.
-
-    Only the first call of a typed message is checked: a later change within the turn is Hermes' own
-    (retry, fallback). Once told about a provider, the next message to it passes. A message with an
-    image is never blocked. In doubt: None.
-    """
-    if not health._healthy("llm_request"):
-        return None  # the BLOCKED reply would reach the model
-    sid = kwargs.get("session_id")
-    turn = _TURN.pop(sid, None)
-    if (turn is None or turn[0] != kwargs.get("turn_id") or kwargs.get("api_call_count") != 1
-            or not can_block or confirm._single_query() or turn[1]):
-        return None
-    rec = storage._get_session(sid)
-    old, new = rec.get("route"), _route(kwargs)
-    if not old or not old[0] or not new[0]:
-        return None
-    if any(seen and _same_provider(seen, new) for seen in (old, rec.get("route_told"))):
-        return None
-    size = rec.get("prompt_tokens")
-    if not config._finite_number(size) or size <= 0 or _hermes_may_pick(old, new):
-        return None
-    prev, now = (address if name == "custom" else name for name, address, _ in (old, new))
-    text = confirm._block_text(int(size), now, prev, sid, what="provider")
-    reply = _fake_reply(kwargs, text)
-    # Both saved before the reply is used: if either fails, this raises and the message is sent.
-    _add_mark(text)
-    with storage._storage_lock():
-        storage._write_json_atomic(storage._session_file(sid), dict(storage._read_session(sid), route_told=new))
-    return reply
 
 
 def _send(kwargs: dict[str, Any], next_call: Any, show: bool) -> Any:
@@ -240,22 +106,39 @@ def _queue_note(session_id: Any, text: str, turn_id: Any = None) -> None:
 _NO_USAGE_TEXT = "no cache numbers from this model"
 
 
-def _queue_outcome(kwargs: dict[str, Any], row: dict[str, Any]) -> None:
-    """Keep the result line for transform_llm_output: `CGUARD 13:05 23k rebilled, <cause>`.
+def _no_usage_text(model: Any) -> str:
+    """`no cache numbers from <model>` with the provider left off; the plain sentence when no model is known."""
+    name = model.split("/", 1)[1] if isinstance(model, str) and "/" in model else ""
+    return f"no cache numbers from {name}" if name else _NO_USAGE_TEXT
 
-    Only a call that lost the cache gets one. A model that reports no cache use gets one notice per chat.
+
+_TITLE_MAX = 40  # characters of a chat title in the line, "…" included
+
+
+def _chat_name(session_id: Any) -> str:
+    """Which chat a line is about: its title in quotes, cut to 40 characters, else its short ID."""
+    title = storage._chat_title(session_id)
+    if not title:
+        return storage._short_id(session_id)
+    if len(title) > _TITLE_MAX:
+        title = title[:_TITLE_MAX - 1].rstrip() + "…"
+    return f'"{title}"'
+
+
+def _queue_outcome(kwargs: dict[str, Any], row: dict[str, Any]) -> None:
+    """Keep the result line for transform_llm_output: `CGUARD 13:05 23k rebilled, <cause> — "<chat title>"`.
+
+    Only a call that lost the cache gets one. A model that reports no cache use gets one notice,
+    the first time it answers in this process.
     """
     sid = kwargs.get("session_id")
     if row.get("cause") == "usage_missing":
-        told = _NOTICES_SEEN.get(sid) if isinstance(sid, str) else None
-        if told is None:
-            told = set()
-            if isinstance(sid, str):
-                config._put_capped(_NOTICES_SEEN, sid, told)
-        if _NO_USAGE_TEXT in told:
+        model = row.get("model")
+        told_key = model if isinstance(model, str) and model else "unknown"
+        if told_key in _NO_USAGE_TOLD:
             return
-        told.add(_NO_USAGE_TEXT)
-        body = _NO_USAGE_TEXT
+        _NO_USAGE_TOLD.add(told_key)
+        body = _no_usage_text(model)
     else:
         lost = measure._lost_tokens(row)
         if lost is None:
@@ -264,7 +147,9 @@ def _queue_outcome(kwargs: dict[str, Any], row: dict[str, Any]) -> None:
         if cause == "pause" and config._finite_number(row.get("gap_s")):
             cause = f"pause {_compact_pause(row['gap_s'])}"
         body = f"{measure._short_tokens(tokens)} rebilled, {cause}"
-    _queue_note(sid, f"{config._POST_PREFIX} {confirm._clock()} {body}", kwargs.get("turn_id"))
+    if not isinstance(sid, str) or not sid:
+        return
+    _queue_note(sid, f"{config._POST_PREFIX} {confirm._clock()} {body} — {_chat_name(sid)}", kwargs.get("turn_id"))
 
 
 def _post(text: str) -> bool:
@@ -279,19 +164,14 @@ def _post(text: str) -> bool:
     return False
 
 
-def _post_notices(sid: str) -> None:
-    """Post each one-off notice this session has not had yet."""
-    seen = _NOTICES_SEEN.get(sid)
-    if seen is None:
-        seen = set()
-        config._put_capped(_NOTICES_SEEN, sid, seen)
+def _post_notices() -> None:
+    """Post each one-off notice once, in the first chat that takes it; a failed post waits for the next chat."""
     for reason in list(health._H["pending_notices"]):
         text = reason.removeprefix("cacheguard: ")  # CGUARD already names the plugin
-        if reason in seen or not _post(f"{config._POST_PREFIX} {text}"):
+        if not _post(f"{config._POST_PREFIX} {text}"):
             continue
-        seen.add(reason)
+        health._H["pending_notices"].remove(reason)  # its one post is done: it stays in /cacheguard's health only
         if reason == config._OLD_SETTINGS_NOTICE:  # once per profile, not per chat
-            health._H["pending_notices"].remove(reason)
             with contextlib.suppress(Exception):
                 (config._state_dir() / config._OLD_SETTINGS_FLAG).write_text("1")
 
@@ -308,7 +188,7 @@ def _transform_llm_output(**kwargs: Any) -> Any:
         sid = kwargs.get("session_id")
         turn = kwargs.get("turn_id")
         if isinstance(sid, str) and sid:
-            _post_notices(sid)
+            _post_notices()
         owner = _PENDING_TURN.get(sid)
         if owner and isinstance(turn, str) and turn and owner != turn:
             return None  # another turn of this session (/btw, background review): not its note
@@ -562,7 +442,7 @@ def _take_prefix(sid: str, api_request_id: str) -> tuple[dict[str, Any], dict[st
 
 
 def _on_llm_request(**kwargs: Any) -> Any:
-    """Keep cacheguard's own lines (and the blocked messages) in the chat but out of what
+    """Keep cacheguard's own lines (old BLOCKED replies included) in the chat but out of what
     the model receives. Never raises."""
     try:
         if config._is_unattended(kwargs):
@@ -587,127 +467,8 @@ def _on_llm_request(**kwargs: Any) -> Any:
     return None
 
 
-def _remember_asked(sid: str, asked: Any) -> None:
-    """Keep the model Hermes was asked to use this turn (the chat's session file). Never raises."""
-    try:
-        with storage._storage_lock():
-            rec = storage._read_session(sid)
-            if isinstance(asked, str) and rec.get("asked_model") != asked:
-                storage._write_json_atomic(storage._session_file(sid), dict(rec, asked_model=asked))
-    except Exception:
-        pass
-
-
-# After /model, the CLI and messaging platforms start the next message with this Hermes note (TUI and
-# Desktop do not). Hermes gives pre_llm_call the model name only: the note is the one place with the new provider.
-_SWITCH_NOTE = re.compile(r"\s*\[Note: model was just switched from .+? to .+? via (.+?)\. ")
-
-
-def _switched_to(msg: dict[str, Any]) -> str | None:
-    """The provider named in Hermes' /model note ("via OpenRouter" -> "openrouter"), else None."""
-    found = _SWITCH_NOTE.match(_message_text(msg) or "")
-    return found.group(1).strip().lower().replace(" ", "-") if found else None
-
-
-_ONCE_NOTE = re.compile(r"\s*\[Note: model was just switched from .+? to .+? via .+?\. This override applies to the next turn only\. ")
-
-
-def _hermes_returns(sid: str, rec: dict[str, Any], asked: Any, msg: dict[str, Any]) -> bool:
-    """True when Hermes itself moves the chat back after `/model X --once`: the turn after the once turn
-    asks for the model before it. Saves where the chat was on the once turn, and uses it up on the next
-    turn (that turn's route is then told, so the provider check passes). Never raises."""
-    try:
-        once = bool(_ONCE_NOTE.match(_message_text(msg) or ""))
-        with storage._storage_lock():
-            saved = storage._read_session(sid)
-            before = saved.get("once_from")
-            if once and not before and isinstance(rec.get("asked_model"), str):
-                saved["once_from"] = {"model": rec["asked_model"], "route": rec.get("route")}
-            elif not once:
-                saved.pop("once_from", None)
-            if (once and before) or (not once and not before):
-                return False
-            back = not once and isinstance(before, dict) and before.get("model") == asked
-            if back and before.get("route"):
-                saved["route_told"] = before["route"]
-            storage._write_json_atomic(storage._session_file(sid), saved)
-            return back
-    except Exception:
-        return False
-
-
-def _asked_model_changed(rec: dict[str, Any], asked: Any) -> tuple[int, str] | None:
-    """(size, previous_model) for a real `/model` switch in a chat that has a measured prompt, else None.
-
-    Real: the model asked for this turn is not the one asked last turn, and not the one that
-    answered last either (a fallback answering for a failing primary is not a switch).
-    """
-    stored, was_asked, size = rec.get("model"), rec.get("asked_model"), rec.get("prompt_tokens")
-    if not (isinstance(asked, str) and isinstance(was_asked, str) and isinstance(stored, str) and "/" in stored):
-        return None
-    if was_asked == asked or stored.split("/", 1)[1] == asked:
-        return None
-    return (int(size), stored) if config._finite_number(size) and size > 0 else None
-
-
 def _text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
-
-
-def _on_pre_llm_call(**kwargs: Any) -> Any:
-    """Block a message after a real model change (Hermes pre_llm_call hook). Never raises: any error lets it go.
-
-    A blocked message is not sent. The user sends it with /retry or by sending the same text again; that
-    one resend is let through without a new check. A message with an image is never blocked. A typed
-    message that passes here is noted for the provider check (_route_block).
-    """
-    try:
-        # Without the middleware the chat's last model is never saved: no model change can be seen.
-        # Without llm_request the BLOCKED reply would reach the model.
-        if (config._is_unattended(kwargs) or _is_auxiliary(kwargs) or not health._healthy("middleware")
-                or not health._healthy("llm_request")):
-            return None
-        sid = kwargs.get("session_id")
-        text = kwargs.get("user_message")
-        if isinstance(text, list):  # the TUI passes a message with an image as its content parts
-            text = "\n\n".join(p["text"] for p in text if _is_text_part(p))
-        if isinstance(text, str) and _HERMES_NOTICE.match(text):
-            return None  # a Hermes notice, not typed by the user
-        held = _HELD.pop(sid, None) if isinstance(sid, str) else None
-        # The web UI's /retry sends Hermes's withheld line in place of the blocked text (kept in the row above).
-        if held is not None and isinstance(text, str) and (held == _text_hash(text) or text == config._WITHHELD):
-            return None  # the resend of the message just blocked
-        if not isinstance(sid, str) or not sid or not isinstance(text, str):
-            return None
-        history = kwargs.get("conversation_history")
-        if isinstance(history, list) and history and isinstance(history[-1], dict):
-            config._put_capped(_TURN, sid, (kwargs.get("turn_id"), _message_text(history[-1]) is None))
-        cfg = config._cfg()
-        rec = storage._get_session(sid)
-        asked = kwargs.get("model")
-        _remember_asked(sid, asked)  # also when not blocking: turning the block on later misses no switch
-        if cfg["mode"] != "on" or not cfg["block_model_change"] or confirm._single_query():
-            return None
-        if not isinstance(history, list) or not history or not isinstance(history[-1], dict):
-            return None
-        if _message_text(history[-1]) is None:
-            return None  # an image or other media: /retry refuses it, so it is never blocked
-        if _hermes_returns(sid, rec, asked, history[-1]):
-            return None  # Hermes restored the model after `/model X --once`
-        changed = _asked_model_changed(rec, asked)
-        if not changed:
-            return None
-        size, prev = changed
-        via = _switched_to(history[-1])  # unknown: the model alone, never the old provider
-        message = confirm._block_text(size, f"{via}/{asked}" if via else asked, prev, sid)
-        with storage._storage_lock():  # told: the provider check has nothing left to compare until a reply
-            saved = storage._read_session(sid)
-            if saved.pop("route", None) is not None:
-                storage._write_json_atomic(storage._session_file(sid), saved)
-        config._put_capped(_HELD, sid, _text_hash(text))
-        return {"action": "block", "message": message}
-    except Exception:
-        return None
 
 
 def _on_post_compaction(**kwargs: Any) -> None:

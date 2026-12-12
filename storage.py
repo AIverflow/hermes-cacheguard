@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import tempfile
 import time
 from contextlib import contextmanager
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +37,28 @@ def _safe_name(session_id: str) -> str:
 
 def _session_file(session_id: str) -> Path:
     return _sessions_dir() / f"{_safe_name(session_id)}.json"
+
+
+def _short_id(session: Any) -> str:
+    """The chat ID to show. A terminal chat's `20261212_202250_0a0701` stays whole: it holds its start time.
+    A Desktop chat's `local-` + 64 hex characters keeps `local-` and 8 of them, like a short git hash."""
+    text = str(session)
+    return text if len(text) <= 24 and not text.startswith("local-") else text[:14]
+
+
+def _chat_title(session_id: str) -> str | None:
+    """One chat's title from Hermes' own state.db, read-only, on one line. None when there is no title or
+    anything fails: no file, no table, a broken file."""
+    try:
+        db = sqlite3.connect(f"{config._state_db_path().as_uri()}?mode=ro", uri=True)  # never writes the file
+        try:
+            row = db.execute("select title from sessions where id = ?", (str(session_id),)).fetchone()
+        finally:
+            db.close()
+    except Exception:
+        return None
+    title = " ".join(row[0].split()) if row and isinstance(row[0], str) else ""
+    return title or None
 
 
 _LOCK_WAIT_S = 0.5
@@ -201,11 +225,13 @@ _TOKEN_FIELDS = ("prompt_tokens", "cache_read_tokens", "cache_write_tokens")
 
 def _old_unused_row(row: dict[str, Any]) -> bool:
     """A row nothing reads: no pause at all, a background call of an older version (it had its own task ID),
-    or a short pause on a first call or on a row an older version wrote (it has the old identifiers: now a
-    short row is kept for its cause or its loss). They go away with the normal trimming."""
+    a row of the first journal format (it named its pause bucket, and has no cause), or a short pause on a
+    first call or on a row an older version wrote (it has the old identifiers: now a short row is kept for
+    its cause or its loss). They go away with the normal trimming."""
     gap, sid, task = row.get("gap_s"), row.get("session_id"), row.get("task_id")
     return (row.get("cause") == "auxiliary"
             or (isinstance(sid, str) and bool(sid) and isinstance(task, str) and bool(task) and task != sid)
+            or ("bucket" in row and "cause" not in row)
             or ("gap_s" in row and gap is None)
             or (config._finite_number(gap) and gap < config._MIN_PAUSE_S
                 and (row.get("cause") == "start" or any(key in row for key in _OLD_ID_KEYS))))
@@ -261,14 +287,14 @@ def _read_observations() -> list[dict[str, Any]]:
         with open(path, "rb") as fh:
             lines = [ln for ln in fh.read().split(b"\n") if ln.strip()]
         rows, invalid_rows = _parse_observation_lines(lines)
-        health._set_data_errors({"invalid observation rows skipped"} if invalid_rows else set())
+        health._set_data_errors({"some records were damaged and skipped"} if invalid_rows else set())
         _obs_cache = (key, rows)
         return list(rows)
     except FileNotFoundError:
         health._set_data_errors(set())
         return []
     except Exception:
-        health._set_data_errors({"observation history unavailable"})
+        health._set_data_errors({"cannot read its records just now"})
         return []
 
 
@@ -277,5 +303,115 @@ def _load_observations() -> list[dict[str, Any]]:
         with _storage_lock():
             return _read_observations()
     except Exception:
-        health._set_data_errors({"observation history unavailable"})
+        health._set_data_errors({"cannot read its records just now"})
         return []
+
+
+def _hermes_version() -> str | None:
+    """Hermes' own version (its documented `hermes_cli.__version__`); None when it cannot be read."""
+    try:
+        import hermes_cli
+
+        return str(hermes_cli.__version__)
+    except Exception:
+        return None
+
+
+def _plugin_version() -> str | None:
+    """The `version:` line of plugin.yaml; None when it cannot be read."""
+    try:
+        text = (Path(__file__).parent / "plugin.yaml").read_text(encoding="utf-8")
+        found = re.search(r'^version:\s*["\']?([^"\'\s#]+)', text, re.MULTILINE)
+        return found.group(1) if found else None
+    except Exception:
+        return None
+
+
+def _usage_day(ts: float) -> date:
+    """The local day of a time: the days of the counter are the user's days, not UTC ones."""
+    return datetime.fromtimestamp(float(ts)).date()
+
+
+def _read_usage() -> dict[str, dict[str, dict[str, Any]]]:
+    """The counter as stored: {local day: {model: {"calls": n, "prompt_tokens": n}}}. A missing or damaged
+    file is empty, so a report has no usage rather than an error."""
+    try:
+        data = json.loads(config._usage_path().read_text(encoding="utf-8"))
+        days = data.get("days") if isinstance(data, dict) else None
+        return days if isinstance(days, dict) else {}
+    except Exception:
+        return {}
+
+
+def _record_usage(model: Any, prompt_tokens: Any, ts: Any) -> None:
+    """Add one watched call to the counter: per local day and model, its calls and prompt tokens (the prompt
+    size the journal uses). Keeps the last _USAGE_DAYS days. Never raises and never waits long: the call goes
+    out without it. Caller: the call path that also measures the call, so both count the same calls."""
+    try:
+        if not config._finite_number(ts):
+            return
+        now = float(ts)
+        day = _usage_day(now).isoformat()
+        count = int(prompt_tokens) if config._finite_number(prompt_tokens) and prompt_tokens > 0 else 0
+        with _storage_lock():
+            days = _read_usage()
+            models = days.setdefault(day, {})
+            cell = models.setdefault(str(model or "unknown"), {"calls": 0, "prompt_tokens": 0})
+            cell["calls"] = int(cell.get("calls", 0)) + 1
+            cell["prompt_tokens"] = int(cell.get("prompt_tokens", 0)) + count
+            cutoff = _usage_day(now - config._USAGE_DAYS * 86400).isoformat()
+            for old in [key for key in days if str(key) < cutoff]:
+                del days[old]
+            _replace_file(config._usage_path(), lambda fh: json.dump({"days": days}, fh))
+    except Exception:
+        pass
+
+
+def _usage_by_day() -> tuple[dict[date, int], dict[date, int]]:
+    """(calls per local day, prompt tokens per local day) from the counter. A cell that is not a count is
+    left out, so a hand-edited file cannot break a report."""
+    calls: dict[date, int] = {}
+    tokens: dict[date, int] = {}
+    for key, models in _read_usage().items():
+        try:
+            day = date.fromisoformat(str(key))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(models, dict):
+            continue
+        for cell in models.values():
+            if not isinstance(cell, dict):
+                continue
+            number, size = cell.get("calls"), cell.get("prompt_tokens")
+            if isinstance(number, int) and not isinstance(number, bool) and number > 0:
+                calls[day] = calls.get(day, 0) + number
+            if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+                tokens[day] = tokens.get(day, 0) + size
+    return calls, tokens
+
+
+def _record_versions() -> None:
+    """Add a line to versions.jsonl when the Hermes or plugin version differs from the last line. Never raises."""
+    try:
+        now = {"hermes": _hermes_version(), "cacheguard": _plugin_version()}
+        with _storage_lock():
+            path = config._versions_path()
+            last: Any = None
+            if path.exists():
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    try:
+                        last = json.loads(line)
+                    except ValueError:
+                        pass
+            if isinstance(last, dict) and all(last.get(key) == value for key, value in now.items()):
+                return
+            data = (json.dumps({"ts": time.time(), **now}) + "\n").encode("utf-8")
+            with open(path, "ab+") as fh:
+                size = fh.seek(0, os.SEEK_END)
+                if size:
+                    fh.seek(size - 1)
+                    if fh.read(1) != b"\n":
+                        data = b"\n" + data
+                fh.write(data)
+    except Exception:
+        pass

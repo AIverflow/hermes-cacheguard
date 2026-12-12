@@ -1,7 +1,7 @@
 name: cacheguard
-version: "0.8.1"
+version: "0.9.0"
 tested_hermes: "0.23.6"
-description: "Shows when and why the prompt cache was lost (a short line after the reply, a table by cause and pause), and stops a message after a model or provider change."
+description: "Shows when and why the prompt cache was lost (a short line after the reply, a table by cause and pause)."
 author: "AIverflow"
 requires_hermes: ">=0.23.3"
 config_schema:
@@ -9,15 +9,10 @@ config_schema:
     type: str
     choices: [log, "on"]
     default: "on"
-    description: "log: record only, show nothing, never block. on: also show the result line and block a model or provider change. Default on"
-  block_model_change:
-    type: bool
-    default: true
-    description: "With mode on: stop a message after a model or provider change. true or false; default true"
+    description: "log: record only, show nothing. on: also show the result line. Default on"
 provides_middleware:
   - llm_request
   - llm_execution
 provides_hooks:
   - transform_llm_output
-  - pre_llm_call
   - post_compaction

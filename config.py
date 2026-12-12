@@ -11,13 +11,13 @@ from typing import Any
 from . import health
 
 DEFAULTS: dict[str, Any] = {
-    "mode": "on",  # log: record only. on: also show the result line and block a model or provider change
-    "block_model_change": True,  # with mode on: stop a message after a model or provider change
+    "mode": "on",  # log: record only. on: also show the result line
 }
 _MODES = ("log", "on")
 _JOURNAL_ROWS = 10000  # most calls kept in the journal (a count, not days)
 _CHAT_FILES = 200  # most chat tracking files kept, newest first
-# Settings of 0.7.0 and before: mapped in memory to the two settings above while those are absent, never written.
+_USAGE_DAYS = 400  # most days kept in the usage counter (calls and prompt tokens per day and model)
+# Settings of 0.7.0 and before: mapped in memory to `mode` while it is absent, never written.
 _OLD_GROUPS = ("cli", "desktop", "gateway")
 _OLD_KEYS = (*_OLD_GROUPS, "pause_m", "size_k", "models", "display_on_success", "block_images", "tiny_block",
              "journal_rows", "chat_files")
@@ -26,9 +26,8 @@ _OLD_SETTINGS_FLAG = "old_settings_told"  # in the state dir: the notice was pos
 
 
 _PREFIX = "[CACHEGUARD]"  # the ONE prefix of every line cacheguard adds to a chat
-_BLOCKED_PREFIX = _PREFIX + " BLOCKED · "  # starts every "message not sent" reply; history cleaning finds them by it
+_BLOCKED_PREFIX = _PREFIX + " BLOCKED · "  # starts every "message not sent" reply of older versions; history cleaning finds them by it
 _WITHHELD = "[Message withheld: a pre_llm_call policy hook blocked it.]"  # Hermes's stored text for a message a pre_llm_call hook blocked (agent.message_metadata.PRE_LLM_BLOCK_WITHHELD_PROMPT)
-_SINGLE_QUERY_MODULES = ("approval.context", "tools.approval_context")  # where Hermes keeps _is_single_query_approval_context: 0.23.6+, then up to 0.23.5
 _POST_PREFIX = "CGUARD"  # prefix of the short posted notices (the TUI status bar cuts them at ~45 characters)
 
 
@@ -94,23 +93,17 @@ def _pause_parts(gap_s: float) -> tuple[int, str]:
 
 
 def _old_settings(get: Any) -> dict[str, Any] | None:
-    """The 0.7.0 settings found in config.yaml mapped to {mode, block_model_change}; None when it has none.
+    """The 0.7.0 settings found in config.yaml mapped to {mode}; None when it has none.
 
-    any group block -> on; else any warn -> on without the block; else every group off -> log.
-    A group never set counts with its old default (cli and desktop warn, gateway off)."""
+    any group block or warn -> on; every group off -> log. A group never set counts with its
+    old default (cli and desktop warn, gateway off)."""
     found = {key: get(key, None) for key in _OLD_KEYS}
     if all(value is None for value in found.values()):
         return None
     old_defaults = {"cli": "warn", "desktop": "warn", "gateway": "off"}
     groups = ["off" if found[g] is False else (old_defaults[g] if found[g] is None else found[g])  # YAML reads off as False
               for g in _OLD_GROUPS]
-    mode, block = "on", True
-    if "block" not in groups:
-        if "warn" in groups:
-            block = False
-        elif all(g == "off" for g in groups):
-            mode = "log"
-    return {"mode": mode, "block_model_change": block}
+    return {"mode": "log" if all(g == "off" for g in groups) else "on"}
 
 
 def _cfg() -> dict[str, Any]:
@@ -120,7 +113,7 @@ def _cfg() -> dict[str, Any]:
         # plugins.entries.cacheguard.settings, written by `/cacheguard set`; Hermes reads it per call
         for key, default in DEFAULTS.items():
             cfg[key] = _CTX.get_config(key, default)
-        if _CTX.get_config("mode", None) is None and _CTX.get_config("block_model_change", None) is None:
+        if _CTX.get_config("mode", None) is None:
             old = _old_settings(_CTX.get_config)
             if old is not None:  # mapped on every read; config.yaml is never rewritten
                 cfg.update(old)
@@ -139,9 +132,6 @@ def _cfg() -> dict[str, Any]:
     if not isinstance(cfg["mode"], str) or cfg["mode"] not in _MODES:
         cfg["mode"] = DEFAULTS["mode"]
         errors.add("cacheguard: bad mode in config.yaml; using on.")
-    if not isinstance(cfg["block_model_change"], bool):
-        cfg["block_model_change"] = DEFAULTS["block_model_change"]
-        errors.add("cacheguard: bad block_model_change; using true.")
     _set_config_errors(errors)
     return cfg
 
@@ -163,6 +153,20 @@ def _state_dir() -> Path:
 
 def _obs_path() -> Path:
     return _state_dir() / "observations.jsonl"
+
+
+def _versions_path() -> Path:
+    return _state_dir() / "versions.jsonl"
+
+
+def _usage_path() -> Path:
+    """Calls and prompt tokens per local day and model: how much Hermes was used, to read the losses against."""
+    return _state_dir() / "usage.json"
+
+
+def _state_db_path() -> Path:
+    """Hermes' own stats file: one folder above the cacheguard one, so the profile's. Read-only, by the report."""
+    return _state_dir().parent / "state.db"
 
 
 def _bucket_index(gap_s: float, edges: list[float]) -> int:

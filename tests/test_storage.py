@@ -9,6 +9,7 @@ from conftest import (
     _journal_row,
     append_observation,
     exact_row,
+    observation,
     put_session,
 )
 
@@ -56,7 +57,25 @@ def test_rows_without_the_current_fields_are_skipped(env):
     old = {"model": "p/m", "gap_s": 600, "cold": True}
     env.plugin._obs_path().write_text(json.dumps(old) + "\n" + json.dumps(valid) + "\n")
     assert env.plugin._load_observations() == [valid]
-    assert "invalid observation rows skipped" in env.plugin._H["data_errors"]
+    assert "some records were damaged and skipped" in env.plugin._H["data_errors"]
+
+
+def test_first_format_rows_are_skipped_without_a_warning(env):
+    valid = _journal_row(ts=2.0)
+    first = {"ts": 1.0, "model": "p/m1", "gap_s": 600, "prompt_tokens": 1000,
+             "cache_read_tokens": 900, "cold": True, "bucket": 2}
+    env.plugin._obs_path().write_text(json.dumps(first) + "\n" + json.dumps(valid) + "\n")
+    assert env.plugin._load_observations() == [valid]
+    assert not env.plugin._H["data_errors"] and not env.notices
+
+
+def test_a_damaged_line_still_gives_the_data_error_next_to_an_old_row(env):
+    valid = _journal_row(ts=2.0)
+    first = {"ts": 1.0, "model": "p/m1", "gap_s": 600, "prompt_tokens": 1000,
+             "cache_read_tokens": 900, "cold": True, "bucket": 2}
+    env.plugin._obs_path().write_text("{not json\n" + json.dumps(first) + "\n" + json.dumps(valid) + "\n")
+    assert env.plugin._load_observations() == [valid]
+    assert "some records were damaged and skipped" in env.plugin._H["data_errors"]
 
 
 def test_old_journal_rows_that_nothing_reads_are_ignored_without_a_warning(env):
@@ -302,13 +321,14 @@ def test_rows_under_a_minute_stay_out_of_the_pause_table(env):
     assert env.plugin._suggested_pauses(evaluated) == {}
 
 
-def test_a_written_row_holds_no_session_or_request_identifier(env):
+def test_a_written_row_holds_the_session_id_but_no_request_identifier(env):
     _seed(env, "secret-session")
     _respond(env, 100.0, session_id="secret-session", task_id="secret-session", api_request_id="secret-request")
     text = env.plugin._obs_path().read_text(encoding="utf-8")
-    assert "secret" not in text
+    assert "secret-request" not in text
     row = json.loads(text)
-    assert sorted(row) == sorted(["ts", "model", "api_mode", "gap_s", "prompt_tokens", "cache_read_tokens",
+    assert row["session"] == "secret-session"
+    assert sorted(row) == sorted(["session", "ts", "model", "api_mode", "gap_s", "prompt_tokens", "cache_read_tokens",
                                   "cache_write_tokens", "prev_prompt_tokens", "cause"])
 
 
@@ -391,3 +411,138 @@ def test_history_keeps_early_evidence_past_twenty_thousand_rows(env):
     assert len(rows) == 20001 and rows[0]['model'] == 'p/m'
     append_observation(p, dict(other, ts=3))
     assert len(p._load_observations()) == 20002
+
+
+def _journal_path(env):
+    return env.plugin._obs_path()
+
+
+def test_damaged_last_line_only_loses_itself(env):
+    good = [observation(ts=i) for i in range(3)]
+    for row in good:
+        append_observation(env.plugin, row)
+    cut = '{"ts": 9, "model": "p/é'.encode()[:-1]  # ends inside a multi-byte character
+    with open(_journal_path(env), "ab") as fh:
+        fh.write(cut)
+    append_observation(env.plugin, observation(ts=10))
+    rows = env.plugin._load_observations()
+    assert [r["ts"] for r in rows] == [0, 1, 2, 10]
+    assert "some records were damaged and skipped" in env.plugin._H["data_errors"]
+
+
+def test_trim_survives_invalid_utf8_line(env):
+    path = _journal_path(env)
+    with open(path, "wb") as fh:
+        for i in range(1200):
+            fh.write(json.dumps({"ts": float(i), "n": i}).encode() + b"\n")
+            if i == 5:
+                fh.write(b'{"x": "\xc3\n')
+    with env.plugin._storage_lock():
+        env.plugin._trim_observations(1000)
+    lines = path.read_bytes().split(b"\n")[:-1]
+    assert len(lines) == 1000 and json.loads(lines[-1])["n"] == 1199
+
+
+# ------------------------------------------------------ usage counter ---
+
+
+def _usage_json(env):
+    return json.loads(env.plugin._usage_path().read_text(encoding="utf-8"))
+
+
+def test_a_watched_call_is_counted_for_its_day_and_model(env):
+    _seed(env, "s")
+    _respond(env, 100.0, prompt=1200, cached=1100)
+    day = env.plugin._usage_day(100.0)
+    assert env.plugin._usage_by_day() == ({day: 1}, {day: 1200})
+    assert _usage_json(env)["days"][day.isoformat()]["p/m1"] == {"calls": 1, "prompt_tokens": 1200}
+
+
+def test_the_counter_adds_up_calls_and_models_of_the_same_day(env):
+    _seed(env, "s")
+    _respond(env, 100.0, prompt=1200, cached=1100)
+    _respond(env, 200.0, prompt=1300, cached=1200)
+    _respond(env, 300.0, prompt=500, cached=400, model="m2")
+    day = env.plugin._usage_day(100.0)
+    assert env.plugin._usage_by_day() == ({day: 3}, {day: 3000})
+    assert sorted(_usage_json(env)["days"][day.isoformat()]) == ["p/m1", "p/m2"]
+
+
+def test_a_call_without_usage_is_counted_without_tokens(env):
+    env.plugin._record_response(_payload(), {"usage": None}, 99.0, 100.0, False)
+    day = env.plugin._usage_day(100.0)
+    assert env.plugin._usage_by_day() == ({day: 1}, {})
+
+
+def test_the_counter_keeps_only_its_newest_days(env, monkeypatch):
+    monkeypatch.setattr(env.plugin, "_USAGE_DAYS", 2)
+    _seed(env, "s")
+    _respond(env, 1 * 86400.0)
+    _respond(env, 20 * 86400.0)
+    calls, _ = env.plugin._usage_by_day()
+    assert set(calls) == {env.plugin._usage_day(20 * 86400.0)}
+
+
+def test_a_damaged_usage_file_gives_no_counts(env):
+    env.plugin._usage_path().write_text("{not json", encoding="utf-8")
+    assert env.plugin._usage_by_day() == ({}, {})
+    env.plugin._usage_path().write_text(json.dumps({"days": {"2026-01-01": {"p/m": {"calls": "many"}}}}),
+                                        encoding="utf-8")
+    assert env.plugin._usage_by_day() == ({}, {})
+
+
+def test_the_usage_write_failure_is_silent(env, monkeypatch):
+    def fail(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(env.plugin.os, "replace", fail)
+    env.plugin._record_usage("p/m1", 1000, 100.0)  # does not raise
+    assert not env.plugin._usage_path().exists()
+    assert not list(env.plugin._usage_path().parent.glob("*.tmp"))
+
+
+# ------------------------------------------------------ versions file ---
+
+
+def _version_lines(env):
+    return [json.loads(line) for line in env.plugin._versions_path().read_text().splitlines()]
+
+
+def test_versions_written_once_and_skipped_when_unchanged(env, monkeypatch):
+    monkeypatch.setattr(env.plugin, "_hermes_version", lambda: "0.23.6")
+    monkeypatch.setattr(env.plugin, "_plugin_version", lambda: "0.8.1")
+    env.plugin._record_versions()
+    env.plugin._record_versions()
+    lines = _version_lines(env)
+    assert len(lines) == 1
+    assert lines[0]["hermes"] == "0.23.6" and lines[0]["cacheguard"] == "0.8.1" and lines[0]["ts"] > 0
+
+
+def test_versions_appended_on_a_version_change(env, monkeypatch):
+    monkeypatch.setattr(env.plugin, "_hermes_version", lambda: "0.23.6")
+    monkeypatch.setattr(env.plugin, "_plugin_version", lambda: "0.8.1")
+    env.plugin._record_versions()
+    monkeypatch.setattr(env.plugin, "_hermes_version", lambda: "0.24.0")
+    env.plugin._record_versions()
+    monkeypatch.setattr(env.plugin, "_plugin_version", lambda: "0.9.0")
+    env.plugin._record_versions()
+    assert [(r["hermes"], r["cacheguard"]) for r in _version_lines(env)] == [
+        ("0.23.6", "0.8.1"), ("0.24.0", "0.8.1"), ("0.24.0", "0.9.0")]
+
+
+def test_versions_unreadable_hermes_is_null_and_plugin_version_comes_from_the_manifest(env):
+    env.plugin._record_versions()  # the test's fake hermes_cli has no __version__
+    line = _version_lines(env)[0]
+    assert line["hermes"] is None and line["cacheguard"] == env.plugin._plugin_version() is not None
+
+
+def test_versions_write_error_is_silent(env, monkeypatch):
+    monkeypatch.setattr(env.plugin, "_storage_lock", lambda: (_ for _ in ()).throw(TimeoutError("busy")))
+    env.plugin._record_versions()  # does not raise
+    assert not env.plugin._versions_path().exists()
+
+
+def test_versions_file_is_deleted_by_reset(env, monkeypatch):
+    env.plugin._record_versions()
+    assert env.plugin._versions_path().exists()
+    env.plugin._cmd_reset()
+    assert not env.plugin._versions_path().exists()

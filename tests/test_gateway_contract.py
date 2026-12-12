@@ -1,4 +1,4 @@
-"""Live checks against the installed Hermes: its plugin loader, and a model-change block then /retry through its gateway runner."""
+"""Live checks against the installed Hermes: its plugin loader, middlewares and settings in a real home."""
 import json
 import os
 import shutil
@@ -7,7 +7,6 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PAD = ' x' * 300  # about 150 tokens: over the test size threshold
 HERMES = Path(os.environ['HERMES_AGENT_DIR']) if os.environ.get('HERMES_AGENT_DIR') else Path.home() / '.hermes' / 'hermes-agent'
 
 
@@ -46,73 +45,6 @@ def test_installed_plugin_contract(tmp_path):
     assert 'INSTALLED THREE USAGE MODES VERIFIED' in result.stdout
 
 
-def test_gateway_block_then_retry_or_resend(hermes_python, make_hermes_home, fake_provider):
-    """Real gateway runner, real agent, fake provider: a blocked message never reaches the provider,
-    /retry or the same text again sends it once, and the sent request carries no BLOCKED text."""
-    from e2e_support import RUNNER
-    home = make_hermes_home()
-    result = subprocess.run([hermes_python, "-I", str(RUNNER), "script", str(Path(__file__).resolve()), "retry"],
-                            env=home.env(GATEWAY_ALLOW_ALL_USERS="true"), text=True, capture_output=True, timeout=120)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "RETRY SCENARIO VERIFIED" in result.stdout, result.stdout + result.stderr
-    # The model requests, in order (the title request is another conversation). A blocked message
-    # makes no request, so each of the three messages shows up exactly once, as typed.
-    chats = [r["messages"] for r in fake_provider.requests if "name chat sessions" not in r["messages"][0]["content"]]
-    users = [[m["content"] for m in msgs if m["role"] == "user"] for msgs in chats]
-    sent = [u[-1] for u in users]
-    assert sent[0].startswith("first" + PAD) and sent[1:] == ["second" + PAD, "third" + PAD], [t[:20] for t in sent]  # a first turn gets a hint added
-    assert [len(u) for u in users] == [1, 2, 3]
-    for msgs in chats:
-        assert not any("CACHEGUARD" in str(m["content"]) or "withheld" in str(m["content"]) for m in msgs[1:])
-
-
-def run_retry_scenario():
-    """Runs inside the installed Hermes Python: the gateway runner takes messages from one chat."""
-    import asyncio
-    from types import SimpleNamespace
-
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from e2e_support import switch_model
-    from gateway.config import GatewayConfig, Platform
-    from gateway.platforms.event import MessageEvent
-    from gateway.run import GatewayRunner
-    from gateway.session import SessionSource
-
-    class LocalAdapter:
-        typed_command_prefix = '/'
-        def pause_typing_for_chat(self, chat_id):
-            pass
-        def resume_typing_for_chat(self, chat_id):
-            pass
-        def get_pending_message(self, session_key):
-            return None
-        async def send(self, chat_id, content, **kw):
-            return SimpleNamespace(success=True, message_id='local')
-
-    async def scenario():
-        home = Path(os.environ['HERMES_HOME'])
-        runner = GatewayRunner(GatewayConfig())
-        runner.adapters[Platform.TELEGRAM] = LocalAdapter()
-        origin = SessionSource(platform=Platform.TELEGRAM, chat_id='chat', user_id='owner')
-
-        async def say(text):
-            return await runner._handle_message(MessageEvent(text=text, source=origin, message_id='m'))
-
-        async def after_switch(text):  # the chat last asked for another model: a large message is blocked
-            switch_model(home)
-            return await say(text)
-
-        assert await say('first' + PAD) == 'pong'
-        blocked = await after_switch('second' + PAD)
-        assert blocked.startswith('[CACHEGUARD] BLOCKED · ') and '/retry' in blocked, blocked
-        assert await say('/retry') == 'pong'
-        assert (await after_switch('third' + PAD)).startswith('[CACHEGUARD] BLOCKED · ')
-        assert await say('third' + PAD) == 'pong'
-        print('RETRY SCENARIO VERIFIED')
-
-    asyncio.run(scenario())
-
-
 def run_plugin_contract():
     import socket
     import tempfile
@@ -133,7 +65,7 @@ def run_plugin_contract():
             if (ROOT / name).exists():
                 shutil.copy2(ROOT / name, plugin_dir / name)
         home = Path(os.environ['HERMES_HOME'])
-        (home/'config.yaml').write_text('plugins:\n  entries:\n    cacheguard:\n      settings:\n        mode: "on"\n        block_model_change: true\n')
+        (home/'config.yaml').write_text('plugins:\n  entries:\n    cacheguard:\n      settings:\n        mode: "on"\n')
 
         from hermes_cli.plugin_dev import doctor_plugin
         from hermes_cli.plugin_validate import validate_plugin_dir
@@ -217,4 +149,4 @@ def run_plugin_contract():
 
 
 if __name__ == '__main__':
-    {'retry': run_retry_scenario}.get(sys.argv[1] if len(sys.argv) > 1 else '', run_plugin_contract)()
+    run_plugin_contract()

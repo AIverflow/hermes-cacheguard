@@ -11,7 +11,13 @@ from . import config
 _H: dict[str, Any] = {
     "checks": {}, "noticed": set(),
     "config_errors": set(), "data_errors": set(),
-    "pending_notices": [],  # one-off notices waiting to be posted to each session
+    "pending_notices": [],  # one-off notices not posted yet: each goes once, then is retired
+}
+
+# What the report reads in Hermes' state.db, for the usage of the days before the counter started.
+_USAGE_DB_COLUMNS = {
+    "messages": ("role", "timestamp"),
+    "sessions": ("started_at", "input_tokens", "cache_read_tokens", "cache_write_tokens"),
 }
 
 
@@ -22,7 +28,7 @@ def _set_data_errors(errors: set) -> None:
 
 
 def _notice(reason: str) -> None:
-    """ONE notice per process per reason, kept for transform_llm_output to post (once per session).
+    """ONE notice per process per reason, kept for transform_llm_output to post once, then retire.
     `reason` is a plain sentence for the user."""
     if reason in _H["noticed"]:
         return
@@ -109,6 +115,25 @@ def _has_symbol(module: str, name: str) -> bool:
         return False
 
 
+def _usage_db_ok() -> bool:
+    """True when Hermes' state.db still holds what the report reads for the days before the counter: the
+    assistant messages and the token counts of each chat. No state.db at all is fine (no older usage to read)."""
+    import sqlite3
+
+    path = config._state_db_path()
+    if not path.exists():
+        return True
+    db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    try:
+        for table, columns in _USAGE_DB_COLUMNS.items():
+            found = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+            if not found or not set(columns) <= found:
+                return False
+    finally:
+        db.close()
+    return True
+
+
 def _health() -> dict[str, tuple[bool, str]]:
     """Cheap, offline checks of every Hermes surface this plugin leans on."""
     out: dict[str, tuple[bool, str]] = {}
@@ -133,20 +158,12 @@ def _health() -> dict[str, tuple[bool, str]]:
     check("middleware", lambda: listed("hermes_cli.middleware", "VALID_MIDDLEWARE", "llm_execution"))
     check("llm_request", lambda: listed("hermes_cli.middleware", "VALID_MIDDLEWARE", "llm_request"))
     check("transform_llm_output", lambda: listed("hermes_cli.plugins", "VALID_HOOKS", "transform_llm_output"))
-    check("pre_llm_call", lambda: listed("hermes_cli.plugins", "VALID_HOOKS", "pre_llm_call"))
-    check("provider_routes", lambda: has(
-        ("hermes_cli.config", "load_config"), ("hermes_cli.config", "get_compatible_custom_providers"),
-        ("hermes_cli.fallback_config", "get_fallback_chain"), ("hermes_cli.providers", "normalize_provider"),
-        ("hermes_cli.runtime_provider_custom", "expand_direct_api_alias"),
-        ("hermes_cli.model_normalize", "normalize_model_for_provider"),
-        ("hermes_cli.auth", "resolve_provider")))
-    check("switch_note", lambda: "model was just switched from" in (
-        _module_file("hermes_cli.cli_model_switch_mixin") or Path("/nonexistent")).read_text(errors="ignore"))
     check("usage_api", lambda: has(("agent.usage_pricing", "normalize_usage")))
+    check("pricing_api", lambda: has(("agent.usage_pricing", "get_pricing_entry"),
+                                     ("agent.usage_pricing", "resolve_billing_route")))
     check("config_api", lambda: has(("hermes_constants", "get_hermes_home")))
+    check("usage_db", _usage_db_ok)
     check("cron_execution", lambda: callable(getattr(config._CTX, "current_cron_execution", None)))
-    check("single_query", lambda: any(_has_symbol(module, "_is_single_query_approval_context")
-                                      for module in config._SINGLE_QUERY_MODULES))
     check("post_message", lambda: callable(getattr(config._CTX, "post_message", None)))
     check("set_config", lambda: callable(getattr(config._CTX, "set_config", None)))
     return out
@@ -155,14 +172,12 @@ def _health() -> dict[str, tuple[bool, str]]:
 # One plain sentence per check, printed in the chat. The technical name and detail stay in
 # `/cacheguard` (health section) only.
 _HEALTH_EFFECTS = {
-    "usage_api": "cacheguard: cannot read cache numbers.",
-    "llm_request": "cacheguard: cannot block any change here.",
-    "transform_llm_output": "cacheguard: no result lines in this Hermes.",
-    "provider_routes": "cacheguard: cannot block a provider change.",
-    "switch_note": "cacheguard: blocks may not name the new provider.",
-    "pre_llm_call": "cacheguard: cannot block a model change here.",
+    "usage_api": "cacheguard: cannot read cache numbers: no result lines",
+    "usage_db": "cacheguard: the report has no usage counts for older days.",
+    "pricing_api": "cacheguard: the report shows no prices.",
+    "llm_request": "cacheguard: old cacheguard replies in a chat may reach the model",
+    "transform_llm_output": "cacheguard: this Hermes cannot show result lines",
     "cron_execution": "cacheguard: may treat some cron runs as chats.",
-    "single_query": "cacheguard: chat -q may block a model change.",
     "post_message": "cacheguard: cannot show its lines in this Hermes.",
     "set_config": "cacheguard: cannot save settings in this Hermes.",
     "middleware": "cacheguard: off, it could not start.",
