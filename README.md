@@ -50,7 +50,8 @@ Hermes refuses a cacheguard version that is too new for it. Pick the one that ma
 
 | cacheguard | Hermes | Commit ID |
 |---|---|---|
-| 0.9.0 | 0.23.3 or newer | (current, no ID needed; the model and provider blocks are removed) |
+| 0.9.1 | 0.23.3 or newer | (current, no ID needed; the report opens in the Desktop panel) |
+| 0.9.0 | 0.23.3 or newer | `6f66cd416bedb92b2ba485aaeacb640c78217fc6` |
 | 0.8.1 | 0.23.3 or newer | `cd10b3d5ec35b6c9adc5598cc3e00ba9ddab2937` |
 | 0.7.0 | 0.22.6 to 0.23.2 | `8a45a76ece0f38ba2a339c331c481c7a3075aa16` |
 | 0.4.0 | 0.22.5 | `5c77c14c50e275e196706176f2b704f20c5dec52` |
@@ -84,7 +85,7 @@ A reply that kept the cache shows nothing. The lines never reach the model.
 
 `/cacheguard` adds up the tokens rebilled in the last 30 days, by cause. [Columns and causes](docs/guide.md#the-tables).
 
-`/cacheguard report` writes a page (`report.html` in the `cacheguard` folder of your Hermes home) and prints its path. Open it in a browser: it works offline, in light and dark, in your own time zone. A bar at the top (sticky) names the page and holds three switches: **View** (Simple or Detailed), **Last** (24 h, 3 days, 7 days) and **Show** (dollars at API price, dollars really paid, tokens). The page remembers your choices.
+`/cacheguard report` writes a page (`report.html` in the `cacheguard` folder of your Hermes home). In Hermes Desktop it opens in the panel beside the chat; in the CLI, the TUI, the web UI and the chat apps the command prints a `file://` link to the page, which most terminals let you click. The panel needs two things, granted once: the plugin's desktop half (`desktop/plugin.js`; the desktop app copies it to `desktop-plugins/cacheguard/`, turn it on in Capabilities ▸ Plugins) and the `conversation.cards` permission, asked when you install the plugin (`hermes plugins capabilities cacheguard` shows whether it is granted). Without them Desktop shows the link. It works offline, in light and dark, in your own time zone. A bar at the top (sticky) names the page and holds three switches: **View** (Simple or Detailed), **Last** (24 h, 3 days, 7 days) and **Show** (dollars at API price, dollars really paid, tokens). The page remembers your choices.
 
 **Simple** is the default, one rolling window at a time: what the cache loss cost, the same window before with the change (shown only when the journal holds that whole window, and no percentage when the earlier amount is under $0.10), the 3 costliest causes with what to change, then the 15 costliest losses with their time, model and cause.
 
@@ -115,7 +116,7 @@ Or in `config.yaml`: [docs/config-example.yaml](docs/config-example.yaml).
 |---|---|
 | `/cacheguard` | The settings and the tokens rebilled by cause, for every model |
 | `/cacheguard all` | The same as plain `/cacheguard` (every model) |
-| `/cacheguard report` | Write the report page (Simple: the last 24 h / 3 days / 7 days with the causes and the costliest losses; Detailed: cards, charts, pause table) and print its path |
+| `/cacheguard report` | Write the report page (Simple: the last 24 h / 3 days / 7 days with the causes and the costliest losses; Detailed: cards, charts, pause table) and print a link to it |
 | `/cacheguard <model>` | Only models whose name contains the text |
 | `/cacheguard set <name> <value>` | Change a setting |
 | `/cacheguard reset` | Delete cacheguard's stats and chat tracking (your chats and settings stay) |

@@ -50,7 +50,7 @@ Sources: [Anthropic prompt caching](https://platform.claude.com/docs/en/build-wi
 |---|---|
 | `/cacheguard` | Header (`mode`, measured pauses), health lines if any, the causes table (last 30 days), for every model |
 | `/cacheguard all` | The same as plain `/cacheguard` (every model) |
-| `/cacheguard report` | Write `report.html` in `<hermes home>/cacheguard/` (a Simple view of the last 24 h / 3 days / 7 days, and a Detailed one with the last 30 days: cards, charts, pause table) and print its path |
+| `/cacheguard report` | Write `report.html` in `<hermes home>/cacheguard/` (a Simple view of the last 24 h / 3 days / 7 days, and a Detailed one with the last 30 days: cards, charts, pause table) and print a link to it |
 | `/cacheguard <model>` | Only models whose name contains the text |
 | `/cacheguard set <name> <value>` | Change a setting; with no value it shows the usage |
 | `/cacheguard reset` | Delete cacheguard's stats and chat tracking. Your chats and settings are kept |
@@ -120,7 +120,7 @@ It also counts **every** call it sees, in `usage.json`: per local day and model,
 - A cause with no loss shows `0` and `—`. `context changed` and `unexplained` show only when they have losses.
 - The whole table is left out when no call lost the cache.
 
-**Report page.** `/cacheguard report` writes `report.html` (one file, no network; a small inline script only remembers your choices in the browser). A bar at the top, sticky, names the page and holds three switches, in the same place in both views: `View` (`Simple`, the default, or `Detailed`), `Last` (`24 h`, `3 days`, `7 days`; Simple only) and `Show` (`$ at API price, subscriptions included`, the default, `$ paid only`, `Tokens`). Every figure is written in the three units and the switch shows one; a row or a lane that is zero in the unit shown is hidden in that unit.
+**Report page.** `/cacheguard report` writes `report.html` (one file, no network; a small inline script only remembers your choices in the browser) and opens it where you are: in a Hermes Desktop chat the command posts a card that the plugin's desktop half (`desktop/plugin.js`, turned on once in Capabilities ▸ Plugins) turns into the page in the panel beside the chat (the card needs the `conversation.cards` permission, asked at install; the model only learns that a card was posted, never its path or content), and everywhere else, or when the card is refused, the command prints a `file://` link to the page. A bar at the top, sticky, names the page and holds three switches, in the same place in both views: `View` (`Simple`, the default, or `Detailed`), `Last` (`24 h`, `3 days`, `7 days`; Simple only) and `Show` (`$ at API price, subscriptions included`, the default, `$ paid only`, `Tokens`). Every figure is written in the three units and the switch shows one; a row or a lane that is zero in the unit shown is hidden in that unit.
 
 **Simple** (the default) shows one rolling window at a time, not calendar days:
 

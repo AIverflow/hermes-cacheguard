@@ -530,7 +530,7 @@ def test_report_command_writes_the_file_and_prints_its_path(env):
     env.plugin._load_observations = lambda: [observation(ts=_at(0, 1), read=0, cause="rewrite")]
     out = env.plugin._cmd_show("report")
     path = env.home / "cacheguard" / "report.html"
-    assert out == f"cacheguard: report written to {path}"
+    assert out == f"cacheguard: report written to {path.as_uri()}"
     assert path.read_text(encoding="utf-8").startswith("<!doctype html>")
 
 
@@ -541,44 +541,35 @@ def test_report_command_never_raises(env):
     assert env.plugin._cmd_show("report") == "cacheguard: could not write the report (disk full)."
 
 
-def _open_report(env, monkeypatch, platform, environ=None):
-    opened = []
-    monkeypatch.setattr(env.plugin, "_open_page", lambda path: opened.append(path) or True)
-    for key in ("HERMES_DESKTOP", "SSH_CONNECTION"):
-        monkeypatch.delenv(key, raising=False)
-    for key, value in (environ or {}).items():
-        monkeypatch.setenv(key, value)
+def _report_on(env, platform):
     env.plugin._load_observations = lambda: []
-    return env.plugin._cmd_show("report", platform=platform), opened
+    return env.plugin._cmd_show("report", platform=platform)
 
 
-def test_report_opens_in_the_browser_on_a_local_desktop_chat(env, monkeypatch):
-    out, opened = _open_report(env, monkeypatch, "local")
+def _report_link(env):
+    return (env.home / "cacheguard" / "report.html").as_uri()
+
+
+def test_report_posts_a_card_on_a_desktop_chat(env):
+    """Desktop shows a command's reply as plain text; only a card reaches cacheguard's desktop half."""
+    out = _report_on(env, "local")
     path = env.home / "cacheguard" / "report.html"
-    assert opened == [path] and out == f"cacheguard: report written to {path} and opened in your browser"
+    assert env.cards == [{"text": f"cacheguard: report written to {_report_link(env)}",
+                          "directive": {"name": "cacheguard", "attrs": {"file": str(path)}}}]
+    assert out == "cacheguard: report written."
 
 
-@pytest.mark.parametrize("platform, environ", [
-    ("cli", None), ("telegram", None), ("", None),
-    ("local", {"HERMES_DESKTOP": "1"}),  # Desktop's Hermes on another machine
-    ("local", {"SSH_CONNECTION": "1.2.3.4 5 6.7.8.9 22"}),
-])
-def test_report_is_not_opened_elsewhere(env, monkeypatch, platform, environ):
-    out, opened = _open_report(env, monkeypatch, platform, environ)
-    assert opened == [] and out.endswith("report.html")
+@pytest.mark.parametrize("refusal", [{"ok": False, "error": "consent_required"}, RuntimeError("boom")])
+def test_report_falls_back_to_the_link_when_the_card_fails(env, refusal):
+    env.card_result = refusal
+    assert _report_on(env, "local") == f"cacheguard: report written to {_report_link(env)}"
 
 
-def test_report_says_only_written_when_no_browser_opens(env, monkeypatch):
-    out, _ = _open_report(env, monkeypatch, "local")
-    monkeypatch.setattr(env.plugin, "_open_page", lambda path: False)
-    assert env.plugin._cmd_show("report", platform="local").endswith("report.html")
-
-
-def test_open_page_never_raises(env, monkeypatch):
-    def boom(url):
-        raise RuntimeError("no display")
-    monkeypatch.setattr(env.plugin.webbrowser, "open", boom)
-    assert env.plugin._open_page(env.home / "x.html") is False
+@pytest.mark.parametrize("platform", ["cli", "telegram", "webui", ""])
+def test_report_is_only_a_link_elsewhere(env, platform):
+    """No card off Desktop; the link is a file:// URL so terminals can open it."""
+    assert _report_on(env, platform) == f"cacheguard: report written to {_report_link(env)}"
+    assert env.cards == []
 
 
 # ---- usage: how much Hermes was used, against the losses --------------------

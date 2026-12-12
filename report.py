@@ -7,11 +7,9 @@ from __future__ import annotations
 
 import html
 import math
-import os
 import random
 import sqlite3
 import time
-import webbrowser
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -1319,30 +1317,28 @@ def _page(rows: list[dict[str, Any]]) -> str:
     return _document(body, priced)
 
 
-def _on_local_desktop(platform: str) -> bool:
-    """A chat of Hermes Desktop whose Hermes runs on this machine: a browser opened here is in front of the
-    user. Desktop starts a Hermes on another machine (ssh) with HERMES_DESKTOP=1."""
-    return (platform in _DESKTOP_SOURCES and os.environ.get("HERMES_DESKTOP") != "1"
-            and not os.environ.get("SSH_CONNECTION"))
-
-
-def _open_page(path: Any) -> bool:
-    """Open the page in the default browser; False when none opened. Never raises."""
-    try:
-        return bool(webbrowser.open(path.as_uri()))
-    except Exception:
-        return False
-
-
 def _cmd_report(platform: str = "") -> str:
-    """Write report.html in the cacheguard folder and return the message with its path; on a local Desktop
-    chat, also open it in the browser. Never raises."""
+    """Write report.html in the cacheguard folder and return the message with its link; on a Hermes Desktop
+    chat, post the card that opens the page in the side panel instead. Never raises."""
     try:
         path = config._state_dir() / "report.html"
         page = _page(storage._load_observations())
         storage._replace_file(path, lambda fh: fh.write(page))
     except Exception as exc:
         return f"cacheguard: could not write the report ({exc})."
-    if _on_local_desktop(platform) and _open_page(path):
-        return f"cacheguard: report written to {path} and opened in your browser"
-    return f"cacheguard: report written to {path}"
+    message = f"cacheguard: report written to {path.as_uri()}"  # a file:// URL: clickable where links are
+    if platform in _DESKTOP_SOURCES and _post_report_card(message, path):
+        return "cacheguard: report written."
+    return message
+
+
+def _post_report_card(text: str, path) -> bool:
+    """Post the card desktop/plugin.js claims to open the page in the side panel (Desktop shows a
+    command's reply as plain text, so a directive there is never claimed). Unclaimed, the card shows
+    `text`. True unless the card surely did not land. Never raises."""
+    try:
+        result = config._CTX.post_card(
+            {"text": text, "directive": {"name": "cacheguard", "attrs": {"file": str(path)}}})
+        return bool(result.get("ok")) or result.get("certain") is False
+    except Exception:
+        return False

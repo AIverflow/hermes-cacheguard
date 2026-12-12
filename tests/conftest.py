@@ -47,6 +47,8 @@ class Env:
         self.settings = {}        # plugins.entries.cacheguard.settings
         self.posted = []          # texts given to ctx.post_message
         self.post_ok = True       # False: post_message returns ok=False; an Exception: it raises
+        self.cards = []           # cards given to ctx.post_card
+        self.card_result = {}     # what ctx.post_card answers; an Exception: it raises
 
     @property
     def config(self):  # same mapping as `settings`; older tests use this name
@@ -165,8 +167,17 @@ def env(tmp_path, monkeypatch):
             e.posted.append(text)  # only what was really posted
         return types.SimpleNamespace(ok=bool(e.post_ok), error=None if e.post_ok else "no conversation")
 
+    e.card_result = {"ok": True, "status": "queued"}
+
+    def post_card(card):
+        if isinstance(e.card_result, Exception):
+            raise e.card_result
+        e.cards.append(card)
+        return e.card_result
+
     e.cron_run = None  # what ctx.current_cron_execution() answers
-    plugin._CTX = types.SimpleNamespace(post_message=post_message, set_config=lambda key, value: None,
+    plugin._CTX = types.SimpleNamespace(post_message=post_message, post_card=post_card,
+                                        set_config=lambda key, value: None,
                                         get_config=lambda key, default=None: e.settings.get(key, default),
                                         current_cron_execution=lambda: e.cron_run)
     for name, mod in fakes.items():

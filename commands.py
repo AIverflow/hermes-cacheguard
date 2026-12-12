@@ -21,7 +21,7 @@ _HELP_TEXT = (
     "  /cacheguard                          settings and tokens rebilled by cause, every model (the default)\n"
     "  /cacheguard all                      the same as plain /cacheguard\n"
     "  /cacheguard <model>                  the same, only models whose name contains this text\n"
-    "  /cacheguard report                   write a page with what lost the cache, why, and what to change; print its path\n"
+    "  /cacheguard report                   write a page with what lost the cache, why, and what to change (Desktop: opens in the panel)\n"
     "  /cacheguard set <name> <value>\n"
     + "\n".join(_SET_USAGE.splitlines()[1:]) + "\n"
     "  /cacheguard reset                    delete cacheguard's stats and chat tracking (your chats and settings stay)\n"
